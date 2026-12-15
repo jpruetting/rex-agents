@@ -79,6 +79,12 @@ pub struct Store {
     _lock: File,
 }
 
+pub enum OpenMode {
+    Init,
+    Read,
+    Update,
+}
+
 pub fn state_base() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
         && path.is_absolute()
@@ -92,96 +98,54 @@ pub fn state_base() -> Result<PathBuf> {
     Ok(home.join(".local/state"))
 }
 
-fn private_dir(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.is_dir()
-                || meta.file_type().is_symlink()
-                || meta.permissions().mode() & 0o077 != 0
-            {
-                return Err(Error::new(
-                    "state",
-                    format!(
-                        "{} must be a private directory (0700), not a symlink",
-                        path.display()
-                    ),
-                ));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match fs::DirBuilder::new().mode(0o700).create(path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return private_dir(path);
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
+fn missing(path: &Path) -> Error {
+    Error::new(
+        "state",
+        format!(
+            "{} is missing; ask the original coordinator to run rex-agents init with the same goal",
+            path.display()
+        ),
+    )
 }
 
-fn check_file(path: &Path) -> Result<()> {
+fn check_dir(path: &Path) -> Result<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 => Err(Error::new(
+            "state",
+            format!(
+                "{} must be a private directory (0700), not a symlink",
+                path.display()
+            ),
+        )),
+        Ok(meta) => Ok(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing(path)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn create_dir_if_missing(path: &Path) -> Result<bool> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn check_file(path: &Path, allow_missing: bool) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 => Err(Error::new(
             "state",
             format!("{} must be a private regular file (0600)", path.display()),
         )),
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing(path)),
         Err(e) => Err(e.into()),
     }
 }
 
-pub fn valid_artifact_name(name: &str) -> bool {
-    !name.trim().is_empty()
-        && !name.starts_with('.')
-        && !name.contains(['/', '\\'])
-        && !name.contains(char::is_control)
-}
-
-pub fn list_artifacts(dir: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if let Ok(name) = entry.file_name().into_string()
-            && valid_artifact_name(&name)
-            && entry.file_type()?.is_file()
-        {
-            files.push(name);
-        }
-    }
-    files.sort_unstable();
-    Ok(files)
-}
-
-pub fn publish_artifact(dir: &Path, name: &str, file: tempfile::NamedTempFile) -> Result<PathBuf> {
-    // The directory may have changed while reading stdin.
-    private_dir(dir)?;
-    let directory = File::open(dir)?;
-    let path = dir.join(name);
-    file.persist_noclobber(&path).map_err(|e| {
-        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-            Error::new(
-                "conflict",
-                "Artifact already exists; choose a different name",
-            )
-        } else {
-            e.error.into()
-        }
-    })?;
-    directory.sync_all().map_err(|e| {
-        Error::new(
-            "artifact_sync",
-            format!("Artifact published but directory sync failed: {e}. Check artifact ls before retrying"),
-        )
-    })?;
-    Ok(path)
-}
-
 impl Store {
-    pub fn open(session: &str) -> Result<Self> {
+    pub fn open(session: &str, mode: OpenMode) -> Result<Self> {
         crate::rex::full_id(session, "session")?;
         let base = state_base()?;
         if base.to_str().is_none() {
@@ -190,30 +154,65 @@ impl Store {
                 "Set a UTF-8 state path via XDG_STATE_HOME or HOME",
             ));
         }
-        fs::create_dir_all(&base)?;
+        let init = matches!(mode, OpenMode::Init);
+        if init {
+            fs::create_dir_all(&base)?;
+        }
         let mut dir = base;
         for part in ["rex-agents", "sessions", session] {
             dir.push(part);
-            private_dir(&dir)?;
+            if init {
+                create_dir_if_missing(&dir)?;
+            }
+            check_dir(&dir)?;
         }
         let lock_path = dir.join("session.lock");
-        check_file(&lock_path)?;
+        check_file(&lock_path, init)?;
+        let read_only = matches!(mode, OpenMode::Read);
         let lock = OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            .write(!read_only)
+            .create(init)
             .truncate(false)
             .mode(0o600)
             .open(lock_path)?;
-        lock.lock()?;
+        if read_only {
+            lock.lock_shared()?;
+        } else {
+            lock.lock()?;
+        }
         let path = dir.join("session.json");
-        check_file(&path)?;
+        check_file(&path, init)?;
         Ok(Self { path, _lock: lock })
+    }
+
+    pub fn initialize(&self, new_state: Option<&State>) -> Result<PathBuf> {
+        let dir = self.path.with_file_name("artifacts");
+        let created = create_dir_if_missing(&dir)?;
+        let result = self.artifacts_dir().and_then(|dir| {
+            if let Some(state) = new_state {
+                self.save(state)?;
+            }
+            Ok(dir)
+        });
+        if created && result.is_err() {
+            // Roll back only the empty directory we just created, never evidence.
+            let _ = fs::remove_dir(&dir);
+        }
+        result
     }
 
     pub fn artifacts_dir(&self) -> Result<PathBuf> {
         let dir = self.path.with_file_name("artifacts");
-        private_dir(&dir)?;
+        if check_dir(&dir)?.permissions().mode() & 0o700 != 0o700 {
+            return Err(Error::new(
+                "state",
+                format!(
+                    "{} requires owner access (0700); check permissions and umask",
+                    dir.display()
+                ),
+            ));
+        }
         Ok(dir)
     }
 

@@ -1,11 +1,9 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 fn cli(args: &[&str]) -> std::process::Output {
@@ -35,8 +33,9 @@ fn embedded_guide_works_without_rex_and_matches_binary() {
 fn missing_identity_and_usage_are_machine_readable() {
     for (args, code, error) in [
         (vec!["context", "--json"], 1, "identity"),
-        (vec!["artifact", "ls", "--json"], 1, "identity"),
-        (vec!["artifact", "new", "notes", "--json"], 1, "identity"),
+        (vec!["artifact", "path", "--json"], 1, "identity"),
+        (vec!["artifact", "ls", "--json"], 2, "usage"),
+        (vec!["artifact", "new", "notes", "--json"], 2, "usage"),
         (vec!["wait", "--for", "forever", "--json"], 2, "usage"),
         (vec!["spawn", "worker", "task", "--json"], 2, "usage"),
         (
@@ -76,143 +75,154 @@ fn fixture(dir: &Path) -> impl Fn(&[&str]) -> Command + '_ {
 }
 
 #[test]
-fn concurrent_artifact_writers_publish_one_complete_private_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let command = fixture(dir.path());
-    let init = command(&["init", "Share evidence"]).output().unwrap();
-    let init: Value = serde_json::from_slice(&init.stdout).unwrap();
-    let state = Path::new(init["data"]["state_path"].as_str().unwrap());
-    let original = fs::read(state).unwrap();
-    let context = command(&["context", "--json"]).output().unwrap();
-    let context: Value = serde_json::from_slice(&context.stdout).unwrap();
-    let root = Path::new(context["data"]["artifacts_dir"].as_str().unwrap());
-    assert_eq!(root, state.with_file_name("artifacts"));
-    assert_eq!(
-        fs::metadata(root).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-
-    let name = "trace λ.bin";
-    let path = root.join(name);
-    let mut writers = [b"\0first\xff".as_slice(), b"\xffsecond\0"].map(|bytes| {
-        let mut child = command(&["artifact", "new", name, "--json"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.as_mut().unwrap().write_all(bytes).unwrap();
-        (child, bytes)
-    });
-    // Wait for both writers to start staging before letting either see EOF.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fs::read_dir(root).unwrap().count() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "Writers could not stage concurrently"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut listing = command(&["artifact", "ls", "--json"])
-        .stdout(Stdio::piped())
-        .spawn()
+fn only_init_creates_or_restores_the_shared_directory() {
+    let dir = tempfile::Builder::new()
+        .prefix("team λ ")
+        .tempdir()
         .unwrap();
-    while listing.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "Listing blocked on a writer");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let listing = listing.wait_with_output().unwrap();
-    let list: Value = serde_json::from_slice(&listing.stdout).unwrap();
-    assert_eq!(list["data"]["files"], json!([]));
-    assert!(!path.exists());
-    for (child, _) in &mut writers {
-        drop(child.stdin.take());
-    }
-    let mut winner = None;
-    for (child, bytes) in writers {
-        let out = child.wait_with_output().unwrap();
-        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-        if out.status.success() {
-            assert!(winner.replace(bytes).is_none(), "Both writers succeeded");
-            assert_eq!(result["data"]["path"], json!(path));
-        } else {
-            assert_eq!(out.status.code(), Some(1));
-            assert_eq!(result["error"]["code"], "conflict");
-        }
-    }
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        winner.expect("No writer succeeded")
-    );
-    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
-    assert_eq!(
-        fs::metadata(path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(fs::read(state).unwrap(), original);
-}
-
-#[test]
-fn artifacts_stay_in_the_private_session_directory() {
-    let dir = tempfile::tempdir().unwrap();
     let command = fixture(dir.path());
     let call = |args: &[&str], code| {
         let out = command(args).arg("--json").output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let init = call(&["init", "Keep evidence private"], 0);
+    let lookup = ["artifact", "path"];
+    let initialize = ["init", "Share evidence"];
+    call(&["context"], 1);
+    call(&lookup, 1);
+    assert!(!dir.path().join(".local").exists());
+
+    let init = call(&initialize, 0);
     let state = Path::new(init["data"]["state_path"].as_str().unwrap());
     let root = state.with_file_name("artifacts");
-    let outside = dir.path().join("outside");
-    for bad in [
-        "",
-        "  ",
-        ".",
-        "..",
-        "../other",
-        "sub/dir",
-        "sub\\dir",
-        "x/",
-        ".hidden",
-        "a\nb",
-        outside.to_str().unwrap(),
-    ] {
-        assert_eq!(call(&["artifact", "new", bad], 2)["error"]["code"], "usage");
-    }
-    assert!(!outside.exists());
-    call(&["artifact", "new", "z.txt"], 0);
-    call(&["artifact", "new", "a.txt"], 0);
-    symlink(&outside, root.join("link")).unwrap();
-    fs::create_dir(root.join("sub")).unwrap();
-    fs::write(root.join(".partial"), "unfinished").unwrap();
+    assert_eq!(init["data"]["artifacts_dir"], json!(root));
+    assert_eq!(init["data"]["reused"], false);
     assert_eq!(
-        call(&["artifact", "new", "link"], 1)["error"]["code"],
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let original = fs::read(state).unwrap();
+    let evidence = root.join("trace.bin");
+    fs::write(&evidence, b"\0trace\xff").unwrap();
+    let out = command(&lookup).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert_eq!(out.stdout, format!("{}\n", root.display()).as_bytes());
+    assert_eq!(call(&lookup, 0)["data"], json!({"artifacts_dir":root}));
+    assert_eq!(call(&["context"], 0)["data"]["artifacts_dir"], json!(root));
+    assert_eq!(call(&initialize, 0)["data"]["reused"], true);
+    assert_eq!(fs::read(&evidence).unwrap(), b"\0trace\xff");
+
+    // A compatible pre-artifact session has the same state but no directory.
+    fs::rename(&root, dir.path().join("retained")).unwrap();
+    let context = call(&["context"], 0);
+    assert_eq!(context["data"]["goal"], initialize[1]);
+    assert_eq!(context["data"].get("artifacts_dir"), Some(&Value::Null));
+    let error = command(&lookup).output().unwrap();
+    assert_eq!(error.status.code(), Some(1));
+    assert!(error.stdout.is_empty());
+    assert!(
+        String::from_utf8(error.stderr)
+            .unwrap()
+            .contains("rex-agents init")
+    );
+    assert_eq!(call(&lookup, 1)["error"]["code"], "state");
+    assert_eq!(
+        call(&["init", "Other goal"], 1)["error"]["code"],
         "conflict"
     );
-    assert!(!outside.exists());
+    assert!(!root.exists());
+    let repeated = call(&initialize, 0);
+    assert_eq!(repeated["data"]["reused"], true);
+    assert_eq!(repeated["data"]["artifacts_dir"], json!(root));
     assert_eq!(
-        call(&["artifact", "ls"], 0)["data"],
-        json!({"artifacts_dir":root,"files":["a.txt", "z.txt"]})
+        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
     );
+    assert_eq!(fs::read(state).unwrap(), original);
 
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
-    if fs::File::open(&root).is_err() {
+    let lock = state.with_file_name("session.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+    call(&["context"], 0);
+    call(&lookup, 0);
+    fs::remove_file(&lock).unwrap();
+    call(&["context"], 1);
+    call(&lookup, 1);
+    assert!(!lock.exists());
+}
+
+#[test]
+fn unsafe_artifact_paths_do_not_block_context_or_get_replaced() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let command = fixture(dir.path());
+    let initialize = ["init", "Keep evidence private"];
+    let out = command(&initialize).output().unwrap();
+    let init: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let root = Path::new(init["data"]["artifacts_dir"].as_str().unwrap());
+    let check = || {
+        let out = command(&["context"]).output().unwrap();
+        assert!(out.status.success());
+        let context: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(context["data"]["name"], "coordinator");
+        assert!(context["data"]["artifacts_dir"].is_null());
+        for args in [initialize, ["artifact", "path"]] {
+            let out = command(&args).arg("--json").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(error["error"]["code"], "state");
+        }
+    };
+    for mode in [0o755, 0o500, 0o000] {
+        fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
+        check();
         assert_eq!(
-            call(&["artifact", "new", "unreadable"], 1)["error"]["code"],
-            "io"
+            fs::metadata(root).unwrap().permissions().mode() & 0o777,
+            mode
         );
-        assert!(!root.join("unreadable").exists());
     }
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(call(&["artifact", "ls"], 1)["error"]["code"], "state");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::rename(&root, &outside).unwrap();
-    symlink(&outside, &root).unwrap();
-    assert_eq!(
-        call(&["artifact", "new", "other"], 1)["error"]["code"],
-        "state"
-    );
-    assert!(!outside.join("other").exists());
+    fs::remove_dir(root).unwrap();
+    let mut masked = command(&initialize);
+    // SAFETY: umask is async-signal-safe and affects only this child.
+    unsafe {
+        masked.pre_exec(|| {
+            libc::umask(0o777);
+            Ok(())
+        });
+    }
+    let out = masked.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("umask"));
+    assert!(!root.exists());
+    symlink(dir.path(), root).unwrap();
+    check();
+    assert!(root.is_symlink());
+    fs::remove_file(root).unwrap();
+    fs::write(root, "preserve").unwrap();
+    check();
+    assert_eq!(fs::read(root).unwrap(), b"preserve");
+}
+
+// APFS does not accept invalid UTF-8 filenames.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_initial_save_leaves_no_new_artifacts_directory() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir().unwrap();
+    let command = fixture(dir.path());
+    // The project path cannot be serialized into session.json.
+    let invalid = dir.path().join(OsStr::from_bytes(b"project-\xff"));
+    fs::create_dir(&invalid).unwrap();
+    let out = command(&["init", "Share evidence"])
+        .current_dir(invalid)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let sessions = dir.path().join(".local/state/rex-agents/sessions");
+    for entry in fs::read_dir(sessions).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!path.join("session.json").exists());
+        assert!(!path.join("artifacts").exists());
+    }
 }
 
 #[test]

@@ -7,12 +7,12 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     os::unix::process::CommandExt,
     process::Command,
     time::{Duration, Instant},
 };
-use store::{Member, State, Store};
+use store::{Member, OpenMode, State, Store};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -55,13 +55,13 @@ struct Cli {
 enum Action {
     /// Adopt this existing main block as coordinator. Never creates a session.
     #[command(
-        long_about = "Adopt this existing main block as coordinator. Never creates a session.\n\nRepeating the same goal in the same main block is safe. One goal per Rex session: completing a handoff does not reset the team."
+        long_about = "Adopt this existing main block as coordinator and create the private artifact directory. Never creates a session.\n\nRepeat with the same goal in the original coordinator block to restore a missing directory. Existing files and team history are preserved. One goal per Rex session: completing a handoff does not reset the team."
     )]
     Init {
         /// Team objective and constraints; stored locally in plaintext.
         goal: String,
     },
-    /// Show verified identity, assignment, state path and shared artifact directory.
+    /// Show verified identity, assignment, state path and artifact directory if available.
     Context,
     /// Open an interactive worker in a named, unfocused window (coordinator only).
     #[command(
@@ -91,7 +91,7 @@ enum Action {
     },
     /// Show reports, handoffs, runtime evidence and the last durable event ID.
     Status,
-    /// Share files with other agents in this Rex session.
+    /// Locate this session's shared artifact directory.
     Artifact {
         #[command(subcommand)]
         command: Artifact,
@@ -150,17 +150,11 @@ enum Action {
 
 #[derive(Subcommand)]
 enum Artifact {
-    /// List the session's artifact directory and file names.
-    #[command(visible_alias = "list")]
-    Ls,
-    /// Save stdin to a new file without replacing existing work.
+    /// Print the absolute path to the shared directory without creating it.
     #[command(
-        after_help = "Example:\n  rex-agents artifact new client-trace.json --json < trace.json"
+        after_help = "Example:\n  dir=\"$(rex-agents artifact path)\" || exit 1\n  ls \"$dir\""
     )]
-    New {
-        /// One visible filename, not a path. Choose a new name on conflict.
-        name: String,
-    },
+    Path,
 }
 
 #[derive(Subcommand)]
@@ -272,8 +266,8 @@ fn ok(data: Value) -> (Option<Value>, i32) {
     (Some(json!({"schema_version":1,"ok":true,"data":data})), 0)
 }
 
-fn load(id: &rex::Identity) -> Result<(Store, State, String)> {
-    let store = Store::open(&id.session_id)?;
+fn load(id: &rex::Identity, mode: OpenMode) -> Result<(Store, State, String)> {
+    let store = Store::open(&id.session_id, mode)?;
     let state = store.load()?;
     if state.session_id != id.session_id || state.host_id != id.host_id {
         return Err(Error::new(
@@ -305,24 +299,6 @@ fn text(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_executor(id: &rex::Identity) -> Result<()> {
-    let (store, state, caller) = load(id)?;
-    drop(store);
-    let member = &state.members[&caller];
-    if let Some(pid) = member.executor_pid {
-        let process = rex::json(&["block", "call", "-b", &id.block_id, "process"])?;
-        if member.server_instance != id.instance_id
-            || process["child"]["pid"].as_u64() != Some(pid.into())
-        {
-            return Err(Error::new(
-                "executor_changed",
-                "Cannot verify the original executor: it exited, changed, or process evidence is unavailable. Preserve the assignment and ask the coordinator to recover explicitly",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
     if matches!(
         action,
@@ -340,8 +316,23 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         return Ok((None, 0));
     }
     let id = rex::identity()?;
+    if matches!(action, Action::Report { .. } | Action::Done { .. }) {
+        let (store, state, caller) = load(&id, OpenMode::Read)?;
+        drop(store);
+        let member = &state.members[&caller];
+        if let Some(pid) = member.executor_pid {
+            let process = rex::json(&["block", "call", "-b", &id.block_id, "process"])?;
+            if member.server_instance != id.instance_id
+                || process["child"]["pid"].as_u64() != Some(pid.into())
+            {
+                return Err(Error::new(
+                    "executor_changed",
+                    "Cannot verify the original executor: it exited, changed, or process evidence is unavailable. Preserve the assignment and ask the coordinator to recover explicitly",
+                ));
+            }
+        }
+    }
     let mut terminal = if matches!(action, Action::Report { .. } | Action::Done { .. }) {
-        verify_executor(&id)?;
         rex::status_terminal(&id)
     } else {
         Err("No report requested".into())
@@ -349,8 +340,8 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
     match action {
         Action::Init { goal } => {
             text(&goal)?;
-            let store = Store::open(&id.session_id)?;
-            if store.path.try_exists()? {
+            let store = Store::open(&id.session_id, OpenMode::Init)?;
+            let new_state = if store.path.try_exists()? {
                 let state = store.load()?;
                 if state.host_id != id.host_id
                     || state.session_id != id.session_id
@@ -362,39 +353,39 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                         "Session already assigned; return to the original coordinator and goal. Reassignment is never implicit",
                     ));
                 }
-                return Ok(ok(
-                    json!({"name":"coordinator","state_path":store.path,"reused":true}),
-                ));
-            }
-            let mut state = State {
-                format_version: store::FORMAT,
-                session_id: id.session_id,
-                host_id: id.host_id,
-                project: std::env::current_dir()?,
-                goal: goal.clone(),
-                members: BTreeMap::new(),
-                events: vec![],
-                last_event_id: 0,
+                None
+            } else {
+                let mut state = State {
+                    format_version: store::FORMAT,
+                    session_id: id.session_id,
+                    host_id: id.host_id,
+                    project: std::env::current_dir()?,
+                    goal: goal.clone(),
+                    members: BTreeMap::new(),
+                    events: vec![],
+                    last_event_id: 0,
+                };
+                state.members.insert(
+                    "coordinator".into(),
+                    Member {
+                        task: goal.clone(),
+                        attempt: uuid::Uuid::new_v4().to_string(),
+                        block_id: Some(id.block_id),
+                        window_id: Some(id.window_id),
+                        executor_pid: None,
+                        server_instance: id.instance_id,
+                        phase: "working".into(),
+                        latest: String::new(),
+                        handoff: None,
+                        launch: "adopted".into(),
+                    },
+                );
+                state.event("coordinator", "coordinator", "init", &goal);
+                Some(state)
             };
-            state.members.insert(
-                "coordinator".into(),
-                Member {
-                    task: goal.clone(),
-                    attempt: uuid::Uuid::new_v4().to_string(),
-                    block_id: Some(id.block_id),
-                    window_id: Some(id.window_id),
-                    executor_pid: None,
-                    server_instance: id.instance_id,
-                    phase: "working".into(),
-                    latest: String::new(),
-                    handoff: None,
-                    launch: "adopted".into(),
-                },
-            );
-            state.event("coordinator", "coordinator", "init", &goal);
-            store.save(&state)?;
+            let dir = store.initialize(new_state.as_ref())?;
             Ok(ok(
-                json!({"name":"coordinator","state_path":store.path,"reused":false}),
+                json!({"name":"coordinator","state_path":store.path,"artifacts_dir":dir,"reused":new_state.is_none()}),
             ))
         }
         Action::Exec {
@@ -409,7 +400,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                     "Launch session changed; refusing registration",
                 ));
             }
-            let store = Store::open(&session)?;
+            let store = Store::open(&session, OpenMode::Update)?;
             let mut state = store.load()?;
             if state.host_id != id.host_id {
                 return Err(Error::new("identity", "Launch host changed"));
@@ -449,7 +440,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             store.save(&state)?;
             drop(store);
             let err = Command::new(&command[0]).args(&command[1..]).exec();
-            let (store, mut state, _) = load(&id)?;
+            let (store, mut state, _) = load(&id, OpenMode::Update)?;
             state.members.get_mut(&name).expect("registered").phase = "failed".into();
             state.event(
                 &name,
@@ -511,7 +502,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             ));
             let launch_path =
                 std::env::join_paths(paths).map_err(|e| Error::new("launcher", e.to_string()))?;
-            let (store, mut state, caller) = load(&id)?;
+            let (store, mut state, caller) = load(&id, OpenMode::Update)?;
             coordinator(&caller)?;
             if state.members.contains_key(&name) {
                 return Err(Error::new(
@@ -587,7 +578,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                 ])
                 .args(&command);
             let launched = launch.output();
-            let (store, mut state, _) = load(&id)?;
+            let (store, mut state, _) = load(&id, OpenMode::Update)?;
             let worker = state
                 .members
                 .get_mut(&name)
@@ -628,7 +619,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         Action::Run { name, mut command } => {
             text(&name)?;
             command[0] = rex::executable(&command[0])?.to_string_lossy().into_owned();
-            let (store, state, _) = load(&id)?;
+            let (store, state, _) = load(&id, OpenMode::Read)?;
             let project = state.project.clone();
             drop(store);
             let out = rex::command()
@@ -683,7 +674,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             progress,
             follow,
         } => {
-            let (store, state, caller) = load(&id)?;
+            let (store, state, caller) = load(&id, OpenMode::Read)?;
             if let Some(name) = &name
                 && !state.members.contains_key(name)
             {
@@ -696,7 +687,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             let start = Instant::now();
             let mut cursor = after;
             loop {
-                let (store, state, current) = load(&id)?;
+                let (store, state, current) = load(&id, OpenMode::Read)?;
                 if current != caller {
                     return Err(Error::new(
                         "identity",
@@ -743,53 +734,28 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             }
         }
         Action::Context => {
-            let (store, state, caller) = load(&id)?;
+            let (store, state, caller) = load(&id, OpenMode::Read)?;
             Ok(ok(
                 json!({"name":caller,"role":if caller == "coordinator" {"coordinator"} else {"worker"},"assignment":state.members[&caller].task,
-                "artifacts_dir":store.artifacts_dir()?,
+                "artifacts_dir":store.artifacts_dir().ok(),
                 "goal":state.goal,"project":state.project,"state_path":store.path,"session_id":id.session_id,"window_id":id.window_id,"block_id":id.block_id,
                 "rex_version":id.rex_version,"api_revision":id.api_revision,"endpoint":id.endpoint}),
             ))
         }
-        Action::Artifact { command } => {
-            let (store, _, _) = load(&id)?;
+        Action::Artifact {
+            command: Artifact::Path,
+        } => {
+            let (store, _, _) = load(&id, OpenMode::Read)?;
             let dir = store.artifacts_dir()?;
             drop(store);
-            match command {
-                Artifact::Ls => Ok(ok(
-                    json!({"artifacts_dir":dir, "files":store::list_artifacts(&dir)?}),
-                )),
-                Artifact::New { name } => {
-                    if !store::valid_artifact_name(&name) {
-                        return Err(Error::new(
-                            "usage",
-                            "Use one nonblank filename without a leading dot, slashes or control characters",
-                        ));
-                    }
-                    if io::stdin().is_terminal() {
-                        return Err(Error::new(
-                            "usage",
-                            "Pipe or redirect the artifact contents into stdin, e.g. artifact new trace.json < trace.json",
-                        ));
-                    }
-                    // Never hold the session lock while waiting for a producer.
-                    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-                    io::copy(&mut io::stdin().lock(), &mut file)?;
-                    file.as_file().sync_all()?;
-                    if rex::identity()? != id {
-                        return Err(Error::new(
-                            "identity",
-                            "Rex location changed while reading stdin; artifact not published",
-                        ));
-                    }
-                    verify_executor(&id)?;
-                    let path = store::publish_artifact(&dir, &name, file)?;
-                    Ok(ok(json!({"path":path})))
-                }
+            if machine {
+                return Ok(ok(json!({"artifacts_dir":dir})));
             }
+            writeln!(io::stdout().lock(), "{}", dir.display())?;
+            Ok((None, 0))
         }
         Action::Status => {
-            let (store, state, _) = load(&id)?;
+            let (store, state, _) = load(&id, OpenMode::Read)?;
             drop(store);
             let session = rex::json(&["session", "inspect", &id.session_id, "--json"]);
             let mut runtime = BTreeMap::new();
@@ -838,7 +804,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             }
             // Re-read reports after observations. Runtime evidence never mutates phases
             // and can therefore never overwrite a concurrent handoff.
-            let (store, state, _) = load(&id)?;
+            let (store, state, _) = load(&id, OpenMode::Read)?;
             for (name, evidence) in &mut runtime {
                 if state
                     .members
@@ -858,7 +824,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             text: message,
         } => {
             text(&message)?;
-            let (store, mut state, caller) = load(&id)?;
+            let (store, mut state, caller) = load(&id, OpenMode::Update)?;
             if !state.members.contains_key(&name) {
                 return Err(Error::new(
                     "usage",
@@ -875,7 +841,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             failed,
         } => {
             text(&report)?;
-            let (store, mut state, caller) = load(&id)?;
+            let (store, mut state, caller) = load(&id, OpenMode::Update)?;
             let member = state.members.get_mut(&caller).expect("caller");
             if member.handoff.is_some() || member.phase == "failed" {
                 return Err(Error::new(
@@ -920,7 +886,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         }
         Action::Done { summary } => {
             text(&summary)?;
-            let (store, mut state, caller) = load(&id)?;
+            let (store, mut state, caller) = load(&id, OpenMode::Update)?;
             let member = state.members.get_mut(&caller).expect("caller");
             if member.phase == "failed" {
                 return Err(Error::new(
