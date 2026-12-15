@@ -4,12 +4,14 @@ Agents use the CLI. People use Rex and the original agent conversation. Use `rex
 
 ## Coordinate a batch
 
-Announce the objective in the original chat. For a new delegation request, adopt your existing main block and session. A window is a Rex tab; the main block is the agent's original terminal pane. Never borrow another block's REX_BLOCK. This development version supports one goal per Rex session; completing a handoff does not reset the team or free worker names.
+Announce the objective in the original chat. A window is a Rex tab; the main block is the agent's original terminal pane. Never borrow another block's REX_BLOCK. This development version supports one goal per Rex session; completing a handoff does not reset the team or free worker names.
 
-Run one step at a time. If `init` or `context` fails, stop before launching workers and diagnose the mismatch. This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
+If `rex-agents session new` launched you, it already ran `init`. Start at `context` and use the recorded goal. Otherwise, adopt the existing session with `init` first. If either step fails, stop before launching workers and diagnose the mismatch. This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
 
 ```sh
+# Only when adopting an existing session:
 rex-agents init 'Find why checkout is slow; measure only'
+
 rex-agents context --json
 snapshot=$(rex-agents status --json)
 cursor=$(printf '%s' "$snapshot" | jq -er '.data.last_event_id')

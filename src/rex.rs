@@ -7,7 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     time::{Duration, Instant},
 };
@@ -43,20 +43,36 @@ pub fn full_id(value: &str, kind: &str) -> Result<()> {
 }
 
 pub fn command() -> Command {
+    command_at(env::var("REX_SERVER").ok().as_deref())
+}
+
+fn command_at(endpoint: Option<&str>) -> Command {
     let mut cmd = Command::new("rex");
     // Pin an explicit endpoint. REX_SERVER alone can fall back to another server.
-    if let Ok(server) = env::var("REX_SERVER") {
-        cmd.args(["-S", &server]);
+    if let Some(server) = endpoint {
+        cmd.args(["-S", server]);
     }
     cmd.args(["--autostart=false", "--timeout", "3s"]);
     cmd
+}
+
+pub fn launcher(endpoint: &str, binary: &Path) -> Result<Command> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(binary.parent().expect("binary directory").to_owned())
+        .chain(env::split_paths(&path));
+    let mut cmd = command_at(Some(endpoint));
+    cmd.env(
+        "PATH",
+        env::join_paths(paths).map_err(|e| Error::new("launcher", e.to_string()))?,
+    );
+    Ok(cmd)
 }
 
 pub fn output(args: &[&str]) -> Result<Output> {
     command().args(args).output().map_err(|e| {
         Error::new(
             "rex",
-            format!("Cannot execute rex: {e}; install Rex 1.0.1 and run inside its terminal"),
+            format!("Cannot execute rex: {e}; install Rex 1.0.1 on PATH"),
         )
     })
 }
@@ -77,16 +93,13 @@ pub fn json(args: &[&str]) -> Result<Value> {
         .map_err(|e| Error::new("rex_protocol", format!("Invalid Rex JSON: {e}")))
 }
 
-pub fn identity() -> Result<Identity> {
-    let block = env::var("REX_BLOCK").map_err(|_| {
-        Error::new(
-            "identity",
-            "REX_BLOCK is missing; run in the agent's Rex main block",
-        )
-    })?;
-    full_id(&block, "block")?;
-    // -S intentionally ignores inherited context. Pin the server, then verify membership
-    // using block inspect and session inspect instead of guessing from focus.
+#[derive(Deserialize)]
+pub struct Server {
+    pub endpoint: String,
+    pub instance_id: String,
+}
+
+pub fn server() -> Result<Server> {
     let who = json(&["whoami", "--json"])?;
     if who["principal"]["transport"] != "unix" {
         return Err(Error::new(
@@ -100,13 +113,23 @@ pub fn identity() -> Result<Identity> {
             "Expected Rex server 1.0.1 / API revision 31; this version refuses untested protocols",
         ));
     }
+    serde_json::from_value(who)
+        .map_err(|_| Error::new("rex_protocol", "Missing Rex endpoint or server instance"))
+}
+
+pub fn identity() -> Result<Identity> {
+    let block = env::var("REX_BLOCK").map_err(|_| {
+        Error::new(
+            "identity",
+            "REX_BLOCK is missing; run in the agent's Rex main block",
+        )
+    })?;
+    full_id(&block, "block")?;
+    let server = server()?;
     // whoami loses context with explicit -S; a context-aware second call is safe only
     // after pinning the returned endpoint, with no server override.
-    let endpoint = who["endpoint"]
-        .as_str()
-        .ok_or_else(|| Error::new("rex_protocol", "Missing server endpoint"))?;
     let located = Command::new("rex")
-        .env("REX_SERVER", endpoint)
+        .env("REX_SERVER", &server.endpoint)
         .args(["--autostart=false", "--timeout", "3s", "whoami", "--json"])
         .output()?;
     let located: Value = serde_json::from_slice(&located.stdout).map_err(|_| {
@@ -115,7 +138,7 @@ pub fn identity() -> Result<Identity> {
             "Rex cannot locate this block; return to its original terminal",
         )
     })?;
-    if located["instance_id"] != who["instance_id"] || located["block_id"] != block {
+    if located["instance_id"] != server.instance_id || located["block_id"] != block {
         return Err(Error::new(
             "identity",
             "Rex did not verify REX_BLOCK on the selected server; do not use a focused or partial ID",
@@ -150,27 +173,33 @@ pub fn member_of(session: &Value, window: &str, block: &str) -> bool {
     })
 }
 
-pub fn executable(program: &str) -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let paths: Vec<PathBuf> = if program.contains('/') {
-        vec![PathBuf::from(program)]
-    } else {
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .map(|p| p.join(program))
-            .collect()
+pub fn find_executable(program: &str, paths: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let executable = |path: &PathBuf| {
+        path.is_file()
+            && CString::new(path.as_os_str().as_bytes()).is_ok_and(|name| {
+                // SAFETY: name is a live C string. Ask the OS about this user's access.
+                unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+            })
     };
-    let path = paths
-        .into_iter()
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-        .ok_or_else(|| {
-            Error::new(
-                "launcher",
-                format!("Executable {program:?} not found; install it or use -- COMMAND ..."),
-            )
-        })?;
+    if program.contains('/') {
+        Some(PathBuf::from(program)).filter(executable)
+    } else {
+        paths.map(|p| p.join(program)).find(executable)
+    }
+}
+
+pub fn executable(program: &str) -> Result<PathBuf> {
+    let path = find_executable(
+        program,
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()),
+    )
+    .ok_or_else(|| {
+        Error::new(
+            "launcher",
+            format!("Executable {program:?} not found; install it or use -- COMMAND ..."),
+        )
+    })?;
     // Preserve the executable's basename: symlinks can select a multicall applet.
     std::path::absolute(path).map_err(Into::into)
 }

@@ -389,6 +389,168 @@ fn rex_executable() -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires local Rex 1.0.1; uses only a scripted coordinator"]
+fn session_new_initializes_before_the_first_agent_command() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rex = Rex::new();
+    let home = rex.dir.path();
+    let tools = home.join("fixture tools");
+    let project = home.join("project 'λ' with spaces");
+    let config = home.join("settings/rex-agents/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&tools).unwrap();
+    symlink(rex_executable(), tools.join("rex")).unwrap();
+    fs::write(
+        tools.join("agent"),
+        r#"#!/bin/sh
+set -eu
+rex-agents context --json > context.json
+dir=$(rex-agents artifact path)
+test -d "$dir"
+test -t 0 && test -t 1 && test -t 2 || exit 1
+printf '%s\n' "$#" "$@" > "$dir/argv"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(tools.join("agent"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        &config,
+        r#"executable = "agent"
+args = ["--json", "", "two words 'λ'", "$(echo bad > evaluated); $HOME *", "-follow"]
+"#,
+    )
+    .unwrap();
+    let original = rex.call(&rex.block, &["init", "Unrelated session"]);
+    let before = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    for (inside, goal) in [(false, "Check 'λ' & $HOME"), (true, "A second assignment")] {
+        let mut cmd = rex.command(&rex.block, &["session", "new", goal]);
+        if !inside {
+            cmd.env_remove("REX_BLOCK");
+        }
+        let result = decode(
+            cmd.current_dir(&project)
+                .env("PATH", &tools)
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join("settings"))
+                .output()
+                .unwrap(),
+            0,
+        );
+        let receipt = &result["data"];
+        assert_ne!(receipt["session_id"], rex.session);
+        let block = receipt["block_id"].as_str().unwrap();
+        let context = rex.call(block, &["context"]);
+        let data = &context["data"];
+        assert_eq!(data["role"], "coordinator");
+        assert_eq!(data["goal"], goal);
+        assert_eq!(
+            data["project"],
+            serde_json::json!(project.canonicalize().unwrap())
+        );
+        for id in ["session_id", "window_id", "block_id"] {
+            assert_eq!(data[id], receipt[id]);
+        }
+        let dir = Path::new(data["artifacts_dir"].as_str().unwrap());
+        assert_ne!(data["artifacts_dir"], original["data"]["artifacts_dir"]);
+        assert!(dir.is_dir());
+        rex.rex(&["wait", block, "--for", "5s", "--json"]);
+        let first: Value =
+            serde_json::from_slice(&fs::read(project.join("context.json")).unwrap()).unwrap();
+        assert_eq!(first, context);
+        assert_eq!(
+            fs::read_to_string(dir.join("argv")).unwrap(),
+            "5\n--json\n\ntwo words 'λ'\n$(echo bad > evaluated); $HOME *\n-follow\n"
+        );
+        assert!(!project.join("evaluated").exists());
+        assert_eq!(rex.call(block, &["init", goal])["data"]["reused"], true);
+    }
+    let after = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(before["active_window_id"], after["active_window_id"]);
+    assert_eq!(rex.status()["last_event_id"], 1);
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; uses only a scripted coordinator"]
+fn session_new_stops_on_setup_or_exec_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let rex = Rex::new();
+    let home = rex.dir.path();
+    let config = home.join(".config/rex-agents/config.toml");
+    let script = home.join("custom agent");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(config, format!("executable = {:?}", script)).unwrap();
+    fs::write(&script, "#!/bin/sh\n: > ran\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = || {
+        let out = rex
+            .command(&rex.block, &["session", "new", "Check startup"])
+            .env("HOME", home)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let error = decode(out, 1);
+        assert_eq!(error["error"]["code"], "launcher");
+        assert!(!home.join("ran").exists());
+        error["error"]["message"].as_str().unwrap().to_owned()
+    };
+    fs::create_dir(home.join("state")).unwrap();
+    let blocked = home.join("state/rex-agents");
+    fs::write(&blocked, "preserve").unwrap();
+    let failure = launch();
+    assert!(
+        failure.contains("session:") && failure.contains("private directory"),
+        "{failure}"
+    );
+    assert_eq!(fs::read_to_string(&blocked).unwrap(), "preserve");
+    fs::remove_file(blocked).unwrap();
+    // Executable text without a shebang must not silently run via /bin/sh.
+    fs::write(&script, ": > ran\n").unwrap();
+    assert!(launch().contains("Cannot start"));
+
+    // Control: the same path with a valid interpreter stays alive after launch.
+    fs::write(
+        &script,
+        "#!/bin/sh\nset -eu\ntest \"$#\" -eq 0\necho $$ > ran\nexec /bin/sleep 60\n",
+    )
+    .unwrap();
+    let out = Command::new(CLI)
+        .current_dir(home)
+        .env_remove("REX_BLOCK")
+        .env("REX_SERVER", &rex.socket)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .args(["session", "new", "Check startup"])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let output = String::from_utf8(out.stdout).unwrap();
+    let session = output.strip_suffix('\n').unwrap();
+    let created = rex.rex(&["session", "inspect", session, "--json"]);
+    let block = created["windows"][0]["focused_block_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(text) = fs::read_to_string(home.join("ran"))
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "Coordinator did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let process = rex.rex(&["block", "call", "-b", block, "process"]);
+    assert_eq!(process["child"]["pid"], pid);
+    assert!(process["last_exit"].is_null());
+    assert!(
+        home.join(".local/state/rex-agents/sessions")
+            .join(session)
+            .join("artifacts")
+            .is_dir()
+    );
+}
+
+#[test]
 #[ignore = "requires local Rex 1.0.1; uses only stand-ins for provider CLIs"]
 fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
     use std::os::unix::fs::{PermissionsExt, symlink};

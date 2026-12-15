@@ -33,6 +33,8 @@ fn embedded_guide_works_without_rex_and_matches_binary() {
 fn missing_identity_and_usage_are_machine_readable() {
     for (args, code, error) in [
         (vec!["context", "--json"], 1, "identity"),
+        (vec!["session", "new", "--json"], 2, "usage"),
+        (vec!["session", "new", "  ", "--json"], 2, "usage"),
         (vec!["artifact", "path", "--json"], 1, "identity"),
         (vec!["artifact", "ls", "--json"], 2, "usage"),
         (vec!["artifact", "new", "notes", "--json"], 2, "usage"),
@@ -50,6 +52,57 @@ fn missing_identity_and_usage_are_machine_readable() {
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"]["code"], error);
         assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn session_new_preflights_only_the_user_config_before_contacting_rex() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let project = dir.path().join("project");
+    let config = home.join(".config/rex-agents/config.toml");
+    fs::create_dir_all(project.join(".config/rex-agents")).unwrap();
+    fs::write(
+        project.join(".config/rex-agents/config.toml"),
+        "executable = '/bin/sh'",
+    )
+    .unwrap();
+    symlink("/bin/sh", project.join("agent")).unwrap();
+    let launch = |expected: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rex-agents"))
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", ".config")
+            .env("PATH", ":.")
+            .args(["session", "new", "Measure only", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["error"]["code"], expected, "{result}");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.contains(config.to_str().unwrap()), "{message}");
+    };
+    launch("config");
+    assert!(!home.exists());
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for source in [
+        "executable = [",
+        "args = []",
+        "executable = '  '",
+        "executable = './agent'",
+        "executable = 'agent'\nargs = [1]",
+        "executable = 'agent'\nargs = [\"\\u0000\"]",
+        "executable = 'agent'\narg = ['oops']",
+    ] {
+        fs::write(&config, source).unwrap();
+        launch("config");
+    }
+    for name in ["agent", "not-installed", config.to_str().unwrap()] {
+        fs::write(&config, format!("executable = {name:?}")).unwrap();
+        launch("launcher");
     }
 }
 

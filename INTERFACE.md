@@ -1,11 +1,12 @@
 # CLI contract, schema 1
 
-`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work outside Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31, full canonical IDs and registered main-block membership. `init` registers the existing coordinator; only the private launcher registers a reserved worker. No command creates a Rex session.
+`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work without Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31. `session new` can run outside Rex. It runs `init` in the new main block. `init` also adopts an existing coordinator. Other team commands require full canonical IDs and registered main-block membership.
 
 ## Commands compose without terminal input
 
 | Command | Data returned with `--json` |
 | --- | --- |
+| `session new GOAL` | New `session_id`, `window_id`, `block_id`; without `--json`, prints just the session ID and a newline |
 | `init GOAL` | `name`, `state_path`, `artifacts_dir`, `reused`; same block/goal is idempotent |
 | `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, `artifacts_dir` (nullable), full session/window/block IDs, endpoint and Rex version/revision |
 | `spawn NAME TASK --agent claude\|codex\|cursor` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
@@ -21,6 +22,14 @@
 | `skill show` | Binary `version` and embedded `guide` |
 
 All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments after `--` are never rewritten. Durations accept nonnegative integer `ms`, `s` or `m`, up to 24 hours. Worker names contain 1–48 ASCII letters, digits, `-` or `_`; `coordinator` is reserved. Stored team text is nonempty and at most 65536 UTF-8 bytes.
+
+## Only `session new` reads the coordinator config
+
+The [Cursor example](README.md#start-a-new-session-with-your-preferred-agent) uses `$XDG_CONFIG_HOME/rex-agents/config.toml` on both platforms. An absent, empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. No search starts in the checkout. TOML accepts only `executable` (a name in an absolute PATH directory or an absolute path) and optional `args` (an array of literal strings). No aliases, tilde expansion, shell evaluation or extra arguments. Config and executable checks precede session creation.
+
+`session new` targets a running local server and leaves the caller and client focus alone. Rex starts this binary directly in the caller's current directory with the same PATH setup as `spawn`, plus `XDG_CONFIG_HOME`. A private, one-use connection between the two `rex-agents` processes carries the goal, command and Rex creation receipt. The new terminal checks its server instance, full session/window/block IDs and working directory against that request before calling `init`. On success it replaces itself with the interactive program. No wrapper stays running.
+
+Success confirms initialization and the handoff to the executable, not provider readiness or task completion. An initialization failure prevents execution. A failed exec can leave initialized state. Inspect the retained terminal for diagnostics. If a receipt or confirmation is lost (`launch_uncertain`), check `rex ls` and the new terminal before retrying. The CLI never retries or closes a session automatically.
 
 ## Artifacts belong to the verified session
 
@@ -54,7 +63,7 @@ Child exit 5 is a successful CLI operation returning the child's status, **not**
 
 `run` verifies the child's `last_exit` using Rex after receiving the creation receipt. A wait/transport failure without exit evidence becomes `run_uncertain`, not a fabricated child exit. Signals retain Rex's negative `child_exit_code` and produce CLI exit 1 because there is no normal Unix exit code to propagate.
 
-Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.
+Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `config`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.
 
 `wait --follow` flushes one compact JSON value per line with or without `--json`, including its final timeout record. It exits 5 at the total deadline even after emitting events. End of stream does not mean team success. A broken output pipe stops the stream without cancelling workers.
 

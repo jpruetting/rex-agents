@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod rex;
+mod session;
 mod store;
 
 use clap::{Parser, Subcommand};
@@ -41,7 +42,7 @@ impl From<io::Error> for Error {
 #[command(
     version,
     about = "Coordinate local coding agents through Rex. Agents use this CLI; people use Rex.",
-    after_help = "Start with: rex-agents skill show\nTeam commands require your registered Rex main block. This development version supports one goal per Rex session."
+    after_help = "Use session new GOAL from your project directory or init GOAL in an existing Rex main block. One goal per session.\nFor the workflow: rex-agents skill show"
 )]
 struct Cli {
     /// Emit one JSON value, or JSON Lines with wait --follow.
@@ -53,6 +54,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Start a new Rex session with your configured coordinator.
+    Session {
+        #[command(subcommand)]
+        command: Session,
+    },
     /// Adopt this existing main block as coordinator. Never creates a session.
     #[command(
         long_about = "Adopt this existing main block as coordinator and create the private artifact directory. Never creates a session.\n\nRepeat with the same goal in the original coordinator block to restore a missing directory. Existing files and team history are preserved. One goal per Rex session: completing a handoff does not reset the team."
@@ -138,6 +144,8 @@ enum Action {
         #[command(subcommand)]
         command: Skill,
     },
+    #[command(name = "__coordinator", hide = true)]
+    Coordinator { socket: std::path::PathBuf },
     #[command(name = "__exec", hide = true)]
     Exec {
         name: String,
@@ -145,6 +153,18 @@ enum Action {
         session: String,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Session {
+    /// Initialize a new session in the current directory and start the interactive agent.
+    #[command(
+        after_help = "Configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n  args = [\"Run `rex-agents context --json` and follow the goal and any guidance it returns.\"]\n\nUse a name on PATH or an absolute path. Arguments are optional and literal. The goal is stored in context, not appended to the command.\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Its coordinator and artifact directory are ready before the agent starts. To adopt an existing session, use rex-agents init instead."
+    )]
+    New {
+        /// Team objective and constraints; stored locally in plaintext.
+        goal: String,
     },
 }
 
@@ -300,6 +320,22 @@ fn text(value: &str) -> Result<()> {
 }
 
 fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
+    if let Action::Session {
+        command: Session::New { goal },
+    } = action
+    {
+        text(&goal)?;
+        let receipt = session::new(goal)?;
+        if machine {
+            return Ok(ok(json!(receipt)));
+        }
+        writeln!(io::stdout().lock(), "{}", receipt.session_id)?;
+        return Ok((None, 0));
+    }
+    if let Action::Coordinator { socket } = action {
+        session::start(&socket)?;
+        unreachable!("exec replaces the launcher on success");
+    }
     if matches!(
         action,
         Action::Skill {
@@ -340,53 +376,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
     match action {
         Action::Init { goal } => {
             text(&goal)?;
-            let store = Store::open(&id.session_id, OpenMode::Init)?;
-            let new_state = if store.path.try_exists()? {
-                let state = store.load()?;
-                if state.host_id != id.host_id
-                    || state.session_id != id.session_id
-                    || state.goal != goal
-                    || state.caller(&id.block_id, &id.window_id)? != "coordinator"
-                {
-                    return Err(Error::new(
-                        "conflict",
-                        "Session already assigned; return to the original coordinator and goal. Reassignment is never implicit",
-                    ));
-                }
-                None
-            } else {
-                let mut state = State {
-                    format_version: store::FORMAT,
-                    session_id: id.session_id,
-                    host_id: id.host_id,
-                    project: std::env::current_dir()?,
-                    goal: goal.clone(),
-                    members: BTreeMap::new(),
-                    events: vec![],
-                    last_event_id: 0,
-                };
-                state.members.insert(
-                    "coordinator".into(),
-                    Member {
-                        task: goal.clone(),
-                        attempt: uuid::Uuid::new_v4().to_string(),
-                        block_id: Some(id.block_id),
-                        window_id: Some(id.window_id),
-                        executor_pid: None,
-                        server_instance: id.instance_id,
-                        phase: "working".into(),
-                        latest: String::new(),
-                        handoff: None,
-                        launch: "adopted".into(),
-                    },
-                );
-                state.event("coordinator", "coordinator", "init", &goal);
-                Some(state)
-            };
-            let dir = store.initialize(new_state.as_ref())?;
-            Ok(ok(
-                json!({"name":"coordinator","state_path":store.path,"artifacts_dir":dir,"reused":new_state.is_none()}),
-            ))
+            Ok(ok(init(id, goal)?))
         }
         Action::Exec {
             name,
@@ -496,12 +486,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             let binary_path = binary
                 .to_str()
                 .ok_or_else(|| Error::new("launcher", "Binary path is not UTF-8"))?;
-            let mut paths = vec![binary.parent().expect("binary directory").to_path_buf()];
-            paths.extend(std::env::split_paths(
-                &std::env::var_os("PATH").unwrap_or_default(),
-            ));
-            let launch_path =
-                std::env::join_paths(paths).map_err(|e| Error::new("launcher", e.to_string()))?;
+            let mut launch = rex::launcher(&id.endpoint, &binary)?;
             let (store, mut state, caller) = load(&id, OpenMode::Update)?;
             coordinator(&caller)?;
             if state.members.contains_key(&name) {
@@ -543,8 +528,6 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             drop(store);
             // No lock spans a Rex operation. The child claims this attempt before exec,
             // so even an instant provider's first context sees its registration.
-            let mut launch = rex::command();
-            launch.env("PATH", launch_path);
             launch
                 .args([
                     "window",
@@ -914,6 +897,58 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                 json!({"event":event,"outcome":"submitted","verified":false,"native_status":native}),
             ))
         }
-        Action::Skill { .. } => unreachable!(),
+        Action::Skill { .. } | Action::Session { .. } | Action::Coordinator { .. } => {
+            unreachable!()
+        }
     }
+}
+
+fn init(id: rex::Identity, goal: String) -> Result<Value> {
+    let store = Store::open(&id.session_id, OpenMode::Init)?;
+    let new_state = if store.path.try_exists()? {
+        let state = store.load()?;
+        if state.host_id != id.host_id
+            || state.session_id != id.session_id
+            || state.goal != goal
+            || state.caller(&id.block_id, &id.window_id)? != "coordinator"
+        {
+            return Err(Error::new(
+                "conflict",
+                "Session already assigned; return to the original coordinator and goal. Reassignment is never implicit",
+            ));
+        }
+        None
+    } else {
+        let mut state = State {
+            format_version: store::FORMAT,
+            session_id: id.session_id,
+            host_id: id.host_id,
+            project: std::env::current_dir()?,
+            goal: goal.clone(),
+            members: BTreeMap::new(),
+            events: vec![],
+            last_event_id: 0,
+        };
+        state.members.insert(
+            "coordinator".into(),
+            Member {
+                task: goal.clone(),
+                attempt: uuid::Uuid::new_v4().to_string(),
+                block_id: Some(id.block_id),
+                window_id: Some(id.window_id),
+                executor_pid: None,
+                server_instance: id.instance_id,
+                phase: "working".into(),
+                latest: String::new(),
+                handoff: None,
+                launch: "adopted".into(),
+            },
+        );
+        state.event("coordinator", "coordinator", "init", &goal);
+        Some(state)
+    };
+    let dir = store.initialize(new_state.as_ref())?;
+    Ok(
+        json!({"name":"coordinator","state_path":store.path,"artifacts_dir":dir,"reused":new_state.is_none()}),
+    )
 }

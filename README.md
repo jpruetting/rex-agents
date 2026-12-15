@@ -1,6 +1,6 @@
 # rex-agents
 
-**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI for coordinating local coding agents in an existing Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
+**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI for coordinating local coding agents in a new or existing Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
 
 This **0.1.0 source beta** is for supervised local testing on Linux x86-64 and macOS arm64. Start with the scripted demo. Real providers and visible Mac tab indicators still need testing. Detached tools save their reports but cannot update native Program Status. There is no hosted service, telemetry or background daemon.
 
@@ -27,11 +27,34 @@ rex-agents --help
 rex-agents skill show
 ```
 
-Only use providers and projects you have permission to test. Agents can spend credits and modify shared files. Start your usual agent in another fresh Rex session in a disposable checkout with a sample app, then try this prompt:
+Only use providers and projects you have permission to test. Agents can spend credits and modify shared files.
+
+### Start a new session with your preferred agent
+
+On macOS and Linux, create **`~/.config/rex-agents/config.toml`** once. If `XDG_CONFIG_HOME` is an absolute path, use `$XDG_CONFIG_HOME/rex-agents/config.toml` instead. For Cursor:
+
+```toml
+executable = "agent"
+args = ["Run `rex-agents context --json` and follow the goal and any guidance it returns. See `rex-agents skill show` for the workflow."]
+```
+
+With local Rex running, run one command from the project directory, inside or outside Rex:
+
+```sh
+rex-agents session new 'Find why checkout is slow; measure only'
+```
+
+Open the returned session ID in Rex. Your current session and focus stay where they are. The new terminal runs `init` before starting your agent, so `rex-agents context --json` and `rex-agents artifact path` work immediately. If setup fails, the agent doesn't start. Inspect the retained terminal before trying again.
+
+For another CLI, set `executable` to `"claude"`, `"opencode"` or an absolute path. Adapt `args` to that program's interactive syntax, or omit it to start with no arguments. The Cursor example uses an ordinary initial prompt. The goal lives in `context`; the launcher never appends a prompt or changes permissions. Each argument is literal, with no shell expansion. The launcher reads no checkout configuration.
+
+### Adopt an existing session instead
+
+If your agent is already running in Rex, it can use `rex-agents init 'Find why checkout is slow; measure only'` in its main block without any config file. For example, try this prompt in a disposable project:
 
 > Read `rex-agents skill show`. Find out why checkout is slow. Have one agent measure the client and another measure the server. Don't edit anything. Keep me posted and come back with evidence.
 
-The coordinator adopts its existing session. This development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows and their normal interactive permissions. Built-in launchers select `claude`, `codex`, or Cursor's `agent` command and supply a startup prompt to read their assignment. Provider execution needs that provider's normal installation and account. Custom launchers work through `-- COMMAND ...` without shell interpolation. A shared checkout is not isolation.
+Either way, this development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows and their normal interactive permissions. Built-in worker launchers select `claude`, `codex`, or Cursor's `agent` command and supply a startup prompt to read their assignment. Provider execution needs that provider's normal installation and account. Custom launchers work through `-- COMMAND ...` without shell interpolation. A shared checkout is not isolation.
 
 The version-matched guide is embedded in the binary. An optional discoverable skill is supplied in `skills/coordinating-rex-agents/SKILL.md`; installation is manual and requires choosing the provider's skill directory. Inspect any existing experimental `rex-agents` skill first. No command installs a skill, edits provider settings, or overwrites an existing guide.
 
