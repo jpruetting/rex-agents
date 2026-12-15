@@ -7,11 +7,13 @@
 | Command | Data returned with `--json` |
 | --- | --- |
 | `init GOAL` | `name`, `state_path`, `reused`; same block/goal is idempotent |
-| `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, full session/window/block IDs, endpoint and Rex version/revision |
+| `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, `artifacts_dir`, full session/window/block IDs, endpoint and Rex version/revision |
 | `spawn NAME TASK --agent claude\|codex\|cursor` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
 | `spawn NAME TASK -- COMMAND ...` | Same receipt; custom launcher must read guide/context itself |
 | `run [--name LABEL] -- COMMAND ...` | `kind: child_exit`, `child_exit_code`, Rex split `creation` receipt; child output stays in the split |
 | `status` | `goal`, `project`, `state_path`, `members`, `runtime`, `last_event_id`, `presentation` diagnostic |
+| `artifact ls` (alias `list`) | Absolute `artifacts_dir` and `files`, a sorted array of filenames |
+| `artifact new NAME < FILE` | Absolute `path` of the new file; an existing name returns `conflict` |
 | `send NAME TEXT` | `event`, `delivery: queued`, `read: false` |
 | `report TEXT [--blocked\|--failed]` | `event`, `presentation` diagnostic, `native_status`; ordinary reports resume blocked work |
 | `wait [NAME] [--after ID] [--for DURATION] [--progress]` | Next addressed `event`, without consuming it; optional NAME filters sender |
@@ -19,7 +21,15 @@
 | `done SUMMARY` | `event`, `outcome: submitted`, `verified: false`, `native_status`; identical repeats return `reused: true` without repeating terminal delivery |
 | `skill show` | Binary `version` and embedded `guide` |
 
-All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments after `--` are never rewritten. Durations accept nonnegative integer `ms`, `s` or `m`, up to 24 hours. Names contain 1–48 ASCII letters, digits, `-` or `_`; `coordinator` is reserved. Stored text is nonempty and at most 65536 UTF-8 bytes.
+All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments after `--` are never rewritten. Durations accept nonnegative integer `ms`, `s` or `m`, up to 24 hours. Worker names contain 1–48 ASCII letters, digits, `-` or `_`; `coordinator` is reserved. Stored team text is nonempty and at most 65536 UTF-8 bytes.
+
+## Artifacts belong to the verified session
+
+`context` and `artifact` create a private `artifacts/` directory beside `session.json` on first use. Agents share it regardless of their working directories. `artifact ls` lists regular files only, without following symlinks or scanning subdirectories. Artifact names are nonblank UTF-8 filenames without a leading dot, slashes, backslashes or control characters.
+
+`artifact new` streams redirected or piped stdin as bytes until EOF. It refuses interactive input. It stages a private file without holding the team lock, rechecks Rex identity and the original worker process, then publishes without replacing any existing entry. Concurrent writers to one name get one success and a `conflict` for each other writer. Artifacts persist independently of event history. Use a message or handoff to announce a file.
+
+The selected state directory must have a UTF-8 path so the CLI can return it in JSON. `artifact_sync` means the file appeared but the CLI could not confirm the directory write reached disk. Check `artifact ls` before retrying.
 
 ## JSON distinguishes errors from child exits
 
@@ -45,7 +55,7 @@ Child exit 5 is a successful CLI operation returning the child's status, **not**
 
 `run` verifies the child's `last_exit` using Rex after receiving the creation receipt. A wait/transport failure without exit evidence becomes `run_uncertain`, not a fabricated child exit. Signals retain Rex's negative `child_exit_code` and produce CLI exit 1 because there is no normal Unix exit code to propagate.
 
-Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.
+Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `artifact_sync`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.
 
 `wait --follow` flushes one compact JSON value per line with or without `--json`, including its final timeout record. It exits 5 at the total deadline even after emitting events. End of stream does not mean team success. A broken output pipe stops the stream without cancelling workers.
 

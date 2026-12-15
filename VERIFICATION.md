@@ -17,13 +17,15 @@ This source beta targets supervised local testing. All automated Rex checks use 
 
 The Rex downloads used for local testing were checked against the vendor's published SHA-256. The project does not vendor or redistribute Rex. Rust is edition 2024 and the declared minimum/pinned toolchain is 1.89.0. The portable CI matrix covers 1.89.0 and stable. The real-Rex suite runs separately with the supported binary on PATH.
 
-The beta passed formatting, locked build, clippy with warnings denied, three portable tests and seven real-Rex tests on both listed platforms with Rust 1.89.0. The portable checks also passed on Linux with Rust 1.100.1. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
+The beta passed formatting, locked build, clippy with warnings denied, the portable suite and the real-Rex suite on both listed platforms with Rust 1.89.0. The portable checks also passed on Linux with Rust 1.100.1. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
 
 The README demo ran in a fresh terminal on each platform using an isolated server. Both workers submitted handoffs, each measurement split retained the expected output, and the original tab and pane stayed focused. Repeating the demo refused to reuse the team and created no extra windows. A separate four-second command returned its exit status despite exceeding the three-second connection timeout.
 
 ## The scripted scenario covers coordination, not model judgment
 
 Run `cargo test --locked --test rex -- --ignored` with Rex 1.0.1 on PATH. The synthetic checkout test launches client and server workers concurrently, checks their initial context, exercises visible command splits, waits for distinct blockers, routes answers, and checks both handoffs while preserving the original active window and focused block. It checks server state rather than claiming a Mac screenshot or real-agent conversation.
+
+The artifact test launches two scripted workers in separate working directories. The second lists and copies the first worker's evidence. A second session in the same project starts empty and can reuse the filename without changing the original. The portable suite checks permissions, invalid paths, symlinks and simultaneous binary writes to one name. A separate Linux run held both Rex workers' input streams open, checked that neither pending file appeared in the listing, then released both. One file matched its producer byte for byte and the other writer received `conflict` (exit 1).
 
 A separate launcher test restricts PATH to Rex and stand-ins for `claude`, `codex` and Cursor's `agent`. It checks the executable mapping, a single startup prompt, terminal attachment on all three standard streams, worker context and the submitted handoff. This tests how rex-agents starts a process, not whether a provider accepts the prompt or follows it.
 

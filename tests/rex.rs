@@ -324,6 +324,15 @@ fn lifecycle_failures_argv_and_state_refusal() {
         1,
     );
     assert_eq!(late["error"]["code"], "executor_changed");
+    let late_file = decode(
+        rex.command(exited_block, &["artifact", "new", "late.txt"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(late_file["error"]["code"], "executor_changed");
+    let path = PathBuf::from(init["data"]["state_path"].as_str().unwrap());
+    assert!(!path.with_file_name("artifacts").join("late.txt").exists());
     assert!(rex.status()["members"]["retryable"]["handoff"].is_null());
     let duplicate = decode(rex.spawn("retryable", &["true"]).output().unwrap(), 1);
     assert_eq!(duplicate["error"]["code"], "conflict");
@@ -359,7 +368,6 @@ fn lifecycle_failures_argv_and_state_refusal() {
             .any(|l| l["data"]["event"]["kind"] == "started")
     );
     assert_eq!(lines.last().unwrap()["error"]["code"], "timeout");
-    let path = PathBuf::from(init["data"]["state_path"].as_str().unwrap());
     let original = fs::read(&path).unwrap();
     fs::write(&path, b"{broken").unwrap();
     assert_eq!(
@@ -553,6 +561,121 @@ esac
         "usage"
     );
     assert_eq!(rex.status()["members"].as_object().unwrap().len(), 3);
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn workers_share_artifacts_across_directories_but_not_sessions() {
+    let rex = Rex::new();
+    rex.call(&rex.block, &["init", "Share synthetic evidence"]);
+    let context = rex.call(&rex.block, &["context"]);
+    let root = Path::new(context["data"]["artifacts_dir"].as_str().unwrap());
+    let evidence = root.join("client.txt");
+    let list = |block: &str| rex.call(block, &["artifact", "ls"])["data"].clone();
+    let run = |name: &str, script: &str| {
+        let cwd = rex.dir.path().join(name);
+        fs::create_dir(&cwd).unwrap();
+        decode(
+            rex.spawn(
+                name,
+                &["/bin/sh", "-ec", script, name, evidence.to_str().unwrap()],
+            )
+            .output()
+            .unwrap(),
+            0,
+        );
+        let status = rex.until(|s| s["runtime"][name]["activity"] == "exited");
+        assert_eq!(status["members"][name]["phase"], "done");
+        let listing: Value =
+            serde_json::from_slice(&fs::read(cwd.join("list.json")).unwrap()).unwrap();
+        assert_eq!(
+            listing["data"]["artifacts_dir"],
+            context["data"]["artifacts_dir"]
+        );
+        listing["data"]["files"].clone()
+    };
+    let client = run(
+        "client",
+        r#"
+        cd client
+        printf 'synthetic trace' | rex-agents artifact new client.txt --json
+        rex-agents artifact ls --json > list.json
+        rex-agents done 'Evidence: client.txt'
+    "#,
+    );
+    let server = run(
+        "server",
+        r#"
+        cd server
+        rex-agents artifact ls --json > list.json
+        rex-agents artifact new copy.txt --json < "$1"
+        rex-agents done 'Evidence: copy.txt'
+    "#,
+    );
+    assert_eq!(client, serde_json::json!(["client.txt"]));
+    assert_eq!(server, client);
+    assert_eq!(fs::read(root.join("copy.txt")).unwrap(), b"synthetic trace");
+
+    let other = rex.rex(&[
+        "new",
+        "unrelated",
+        "--keep-open",
+        "--shell=none",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    let block = other["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .unwrap();
+    rex.call(block, &["init", "Share synthetic evidence"]);
+    assert_eq!(list(block)["files"], serde_json::json!([]));
+    let created = rex.call(block, &["artifact", "new", "client.txt"]);
+    let other_path = Path::new(created["data"]["path"].as_str().unwrap());
+    assert_ne!(other_path, evidence);
+    assert!(fs::read(other_path).unwrap().is_empty());
+    assert_eq!(list(block)["files"], client);
+    assert_eq!(
+        list(&rex.block)["files"],
+        serde_json::json!(["client.txt", "copy.txt"])
+    );
+    assert_eq!(fs::read(&evidence).unwrap(), b"synthetic trace");
+
+    // Move only the disposable coordinator window, after staging but before EOF.
+    let upload = rex
+        .command(&rex.block, &["artifact", "new", "pending"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_dir(root).unwrap().count() == 2 {
+        assert!(Instant::now() < deadline, "Writer did not stage");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let moved = Command::new("rex")
+        .arg("-S")
+        .arg(&rex.socket)
+        .args([
+            "--autostart=false",
+            "--timeout",
+            "3s",
+            "window",
+            "move",
+            "-s",
+            &rex.session,
+            context["data"]["window_id"].as_str().unwrap(),
+            "--to",
+            other["session_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(moved.status.success(), "{moved:?}");
+    let refused = decode(upload.wait_with_output().unwrap(), 1);
+    assert_eq!(refused["error"]["code"], "identity");
+    assert!(!root.join("pending").exists());
+    assert!(!other_path.with_file_name("pending").exists());
 }
 
 #[test]

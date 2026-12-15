@@ -134,10 +134,62 @@ fn check_file(path: &Path) -> Result<()> {
     }
 }
 
+pub fn valid_artifact_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+}
+
+pub fn list_artifacts(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string()
+            && valid_artifact_name(&name)
+            && entry.file_type()?.is_file()
+        {
+            files.push(name);
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+pub fn publish_artifact(dir: &Path, name: &str, file: tempfile::NamedTempFile) -> Result<PathBuf> {
+    // The directory may have changed while reading stdin.
+    private_dir(dir)?;
+    let directory = File::open(dir)?;
+    let path = dir.join(name);
+    file.persist_noclobber(&path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Error::new(
+                "conflict",
+                "Artifact already exists; choose a different name",
+            )
+        } else {
+            e.error.into()
+        }
+    })?;
+    directory.sync_all().map_err(|e| {
+        Error::new(
+            "artifact_sync",
+            format!("Artifact published but directory sync failed: {e}. Check artifact ls before retrying"),
+        )
+    })?;
+    Ok(path)
+}
+
 impl Store {
     pub fn open(session: &str) -> Result<Self> {
         crate::rex::full_id(session, "session")?;
         let base = state_base()?;
+        if base.to_str().is_none() {
+            return Err(Error::new(
+                "state",
+                "Set a UTF-8 state path via XDG_STATE_HOME or HOME",
+            ));
+        }
         fs::create_dir_all(&base)?;
         let mut dir = base;
         for part in ["rex-agents", "sessions", session] {
@@ -157,6 +209,12 @@ impl Store {
         let path = dir.join("session.json");
         check_file(&path)?;
         Ok(Self { path, _lock: lock })
+    }
+
+    pub fn artifacts_dir(&self) -> Result<PathBuf> {
+        let dir = self.path.with_file_name("artifacts");
+        private_dir(&dir)?;
+        Ok(dir)
     }
 
     pub fn load(&self) -> Result<State> {

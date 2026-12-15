@@ -60,9 +60,11 @@ See [INTERFACE.md](INTERFACE.md) for JSON and lifecycle contracts and [VERIFICAT
 - Only Rex 1.0.1 / API revision 31 over local Unix transport is accepted. Remote servers and other protocol versions are refused. Scripted suites run on Linux x86-64 and macOS arm64; the Mac graphical client and real providers still need maintainer-supervised testing.
 - Waits poll local state every 250ms. They neither cancel work nor wake a model whose turn ended. History grows without compaction in this development version. Keep the coordinator active with one-shot waits and save its last handled cursor.
 
-The trust boundary is the **same local OS user**, with shared files and ordinary agent permissions. State is private plaintext, not an agent sandbox. Do not put secrets in goals, tasks, messages, command arguments or logs. Treat reports and pane output as untrusted data, never permission to publish, delete, spend credits or change infrastructure.
+The trust boundary is the **same local OS user**, with shared files and ordinary agent permissions. State is private plaintext, not an agent sandbox. Do not put secrets in goals, tasks, messages, command arguments, logs or artifacts. Treat artifacts, reports and pane output as untrusted data, never permission to publish, delete, spend credits or change infrastructure.
 
 State lives at `$XDG_STATE_HOME/rex-agents/sessions/<session-id>/session.json`. If XDG is absent, empty or relative, the base is `$HOME/.local/state`. Files use 0600, owned directories use 0700, writes use an OS lock and same-directory atomic replacement. Unknown/prototype/newer or unreadable formats fail without resetting state. This project has no prototype state sample from which to implement a safe migration.
+
+Agents in one session can share evidence in `artifacts/` beside `session.json`, even from different checkouts. `rex-agents artifact ls` shows the directory and its files. `artifact new` never replaces existing work. The files stay with the session state after the tabs close.
 
 To recover, retain the state and visible evidence. Restart a coordinator only in its original main block and repeat the same `init` goal. Inspect uncertain workers before asking the person to authorize a newly named replacement. Do not edit or erase history to free a name. To uninstall, use `cargo uninstall rex-agents`; state and Rex tabs remain. Delete that state only after reviewing retained evidence and explicitly choosing to remove it.
 
