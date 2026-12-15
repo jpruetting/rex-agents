@@ -42,7 +42,7 @@ impl From<io::Error> for Error {
 #[command(
     version,
     about = "Coordinate local coding agents through Rex. Agents use this CLI; people use Rex.",
-    after_help = "Use session new GOAL from your project directory or init GOAL in an existing Rex main block. One goal per session.\nFor the workflow: rex-agents skill show"
+    after_help = "Start a team from your project directory: rex-agents session new GOAL\nFor the workflow: rex-agents skill show"
 )]
 struct Cli {
     /// Emit one JSON value, or JSON Lines with wait --follow.
@@ -58,14 +58,6 @@ enum Action {
     Session {
         #[command(subcommand)]
         command: Session,
-    },
-    /// Adopt this existing main block as coordinator. Never creates a session.
-    #[command(
-        long_about = "Adopt this existing main block as coordinator and create the private artifact directory. Never creates a session.\n\nRepeat with the same goal in the original coordinator block to restore a missing directory. Existing files and team history are preserved. One goal per Rex session: completing a handoff does not reset the team."
-    )]
-    Init {
-        /// Team objective and constraints; stored locally in plaintext.
-        goal: String,
     },
     /// Show verified identity, assignment, state path and artifact directory if available.
     Context,
@@ -160,7 +152,7 @@ enum Action {
 enum Session {
     /// Initialize a new session in the current directory and start the interactive agent.
     #[command(
-        after_help = "Configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n  args = [\"Run `rex-agents context --json` and follow the goal and any guidance it returns.\"]\n\nUse a name on PATH or an absolute path. Arguments are optional and literal. The goal is stored in context, not appended to the command.\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Its coordinator and artifact directory are ready before the agent starts. To adopt an existing session, use rex-agents init instead."
+        after_help = "On macOS and Linux, configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n\nUse a name on PATH or an absolute path. Optional args are literal strings, for example:\n  args = [\"Run `rex-agents context --json` and follow the goal and any guidance it returns.\"]\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Setup creates the team and shared artifact directory before the agent starts. The goal is stored in context, not appended to the command."
     )]
     New {
         /// Team objective and constraints; stored locally in plaintext.
@@ -352,9 +344,15 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         return Ok((None, 0));
     }
     let id = rex::identity()?;
-    if matches!(action, Action::Report { .. } | Action::Done { .. }) {
+    if matches!(
+        action,
+        Action::Spawn { .. } | Action::Report { .. } | Action::Done { .. }
+    ) {
         let (store, state, caller) = load(&id, OpenMode::Read)?;
         drop(store);
+        if matches!(action, Action::Spawn { .. }) {
+            coordinator(&caller)?;
+        }
         let member = &state.members[&caller];
         if let Some(pid) = member.executor_pid {
             let process = rex::json(&["block", "call", "-b", &id.block_id, "process"])?;
@@ -363,7 +361,9 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             {
                 return Err(Error::new(
                     "executor_changed",
-                    "Cannot verify the original executor: it exited, changed, or process evidence is unavailable. Preserve the assignment and ask the coordinator to recover explicitly",
+                    format!(
+                        "Cannot verify the original {caller} process: it exited, changed, or process evidence is unavailable. Preserve the assignment and inspect status from a live team member before replacing work"
+                    ),
                 ));
             }
         }
@@ -374,10 +374,6 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         Err("No report requested".into())
     };
     match action {
-        Action::Init { goal } => {
-            text(&goal)?;
-            Ok(ok(init(id, goal)?))
-        }
         Action::Exec {
             name,
             attempt,
@@ -901,54 +897,4 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             unreachable!()
         }
     }
-}
-
-fn init(id: rex::Identity, goal: String) -> Result<Value> {
-    let store = Store::open(&id.session_id, OpenMode::Init)?;
-    let new_state = if store.path.try_exists()? {
-        let state = store.load()?;
-        if state.host_id != id.host_id
-            || state.session_id != id.session_id
-            || state.goal != goal
-            || state.caller(&id.block_id, &id.window_id)? != "coordinator"
-        {
-            return Err(Error::new(
-                "conflict",
-                "Session already assigned; return to the original coordinator and goal. Reassignment is never implicit",
-            ));
-        }
-        None
-    } else {
-        let mut state = State {
-            format_version: store::FORMAT,
-            session_id: id.session_id,
-            host_id: id.host_id,
-            project: std::env::current_dir()?,
-            goal: goal.clone(),
-            members: BTreeMap::new(),
-            events: vec![],
-            last_event_id: 0,
-        };
-        state.members.insert(
-            "coordinator".into(),
-            Member {
-                task: goal.clone(),
-                attempt: uuid::Uuid::new_v4().to_string(),
-                block_id: Some(id.block_id),
-                window_id: Some(id.window_id),
-                executor_pid: None,
-                server_instance: id.instance_id,
-                phase: "working".into(),
-                latest: String::new(),
-                handoff: None,
-                launch: "adopted".into(),
-            },
-        );
-        state.event("coordinator", "coordinator", "init", &goal);
-        Some(state)
-    };
-    let dir = store.initialize(new_state.as_ref())?;
-    Ok(
-        json!({"name":"coordinator","state_path":store.path,"artifacts_dir":dir,"reused":new_state.is_none()}),
-    )
 }

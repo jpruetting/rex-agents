@@ -1,13 +1,12 @@
 # CLI contract, schema 1
 
-`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work without Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31. `session new` can run outside Rex. It runs `init` in the new main block. `init` also adopts an existing coordinator. Other team commands require full canonical IDs and registered main-block membership.
+`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work without Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31. Only `session new` starts a team. It can run inside or outside Rex and always creates a separate session. Other team commands require full canonical IDs and registered main-block membership.
 
 ## Commands compose without terminal input
 
 | Command | Data returned with `--json` |
 | --- | --- |
 | `session new GOAL` | New `session_id`, `window_id`, `block_id`; without `--json`, prints just the session ID and a newline |
-| `init GOAL` | `name`, `state_path`, `artifacts_dir`, `reused`; same block/goal is idempotent |
 | `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, `artifacts_dir` (nullable), full session/window/block IDs, endpoint and Rex version/revision |
 | `spawn NAME TASK --agent claude\|codex\|cursor` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
 | `spawn NAME TASK -- COMMAND ...` | Same receipt; custom launcher must read guide/context itself |
@@ -27,15 +26,15 @@ All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments
 
 The [Cursor example](README.md#start-a-new-session-with-your-preferred-agent) uses `$XDG_CONFIG_HOME/rex-agents/config.toml` on both platforms. An absent, empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. No search starts in the checkout. TOML accepts only `executable` (a name in an absolute PATH directory or an absolute path) and optional `args` (an array of literal strings). No aliases, tilde expansion, shell evaluation or extra arguments. Config and executable checks precede session creation.
 
-`session new` targets a running local server and leaves the caller and client focus alone. Rex starts this binary directly in the caller's current directory with the same PATH setup as `spawn`, plus `XDG_CONFIG_HOME`. A private, one-use connection between the two `rex-agents` processes carries the goal, command and Rex creation receipt. The new terminal checks its server instance, full session/window/block IDs and working directory against that request before calling `init`. On success it replaces itself with the interactive program. No wrapper stays running.
+`session new` targets a running local server and leaves the caller and client focus alone. Rex starts this binary directly in the caller's current directory with the same PATH setup as `spawn`, plus `XDG_CONFIG_HOME`. A private, one-use connection between the two `rex-agents` processes carries the goal, command and Rex creation receipt. The new terminal checks its server instance, full session/window/block IDs and working directory against that request. It registers the coordinator, saves the goal and creates the shared directory before replacing itself with the interactive program. No wrapper stays running. The goal is available immediately as `data.goal` and `data.assignment` in `context --json`.
 
 Success confirms initialization and the handoff to the executable, not provider readiness or task completion. An initialization failure prevents execution. A failed exec can leave initialized state. Inspect the retained terminal for diagnostics. If a receipt or confirmation is lost (`launch_uncertain`), check `rex ls` and the new terminal before retrying. The CLI never retries or closes a session automatically.
 
 ## Artifacts belong to the verified session
 
-Only `init` creates the private `artifacts/` directory beside `session.json`. The original coordinator can repeat `init` with the same goal to restore a missing directory or enable sharing in an older compatible session. This preserves files, assignments and history. The state directory must have a UTF-8 path.
+Only `session new` creates the private `artifacts/` directory beside `session.json`. It refuses to reuse an existing session directory, even if the state is incomplete. The state directory must have a UTF-8 path.
 
-`context` and `artifact path` are read-only. Both return the same absolute directory for registered coordinators and workers, regardless of the working directory. If it is missing or unsafe, `context` returns `artifacts_dir: null` alongside the assignment. `init` and `artifact path` require a real directory with owner-only read, write and search permissions (0700). They reject symlinks and never change existing permissions. A missing directory makes lookup return `state` with instructions to repeat `init`. Without `--json`, errors go to stderr and leave stdout empty.
+`context` and `artifact path` are read-only. Both return the same absolute directory for registered coordinators and workers, regardless of the working directory. They require a real directory with owner-only read, write and search permissions (0700). They reject symlinks and never change existing permissions. If the directory is missing or unsafe, `context` returns `artifacts_dir: null` alongside the assignment and `artifact path` returns a `state` error. Without `--json`, errors go to stderr and leave stdout empty. Restore missing artifacts from backup or explicitly recreate the empty directory in the original session.
 
 Use ordinary file tools to list, read and write artifacts. The CLI does not lock or track these writes. Reserve a unique filename with `mktemp` and announce the path after the write succeeds, as shown in the [guide](guide.md#share-evidence-across-working-directories).
 
@@ -75,7 +74,9 @@ Events contain monotonically increasing `id`, `from`, `to`, `kind`, `text`. Kind
 
 `runtime` is keyed by name and reports independently sampled `activity` and `outcome`, with process/exit evidence when available. Known activities: `process_observed`, `exited`, `missing_or_moved_main_block`, `executor_changed`, `unavailable`. Outcomes: `unverified`, `submitted`, `incomplete`, `unknown`. Process evidence does not prove a provider is responsive. Missing process evidence is unknown, not a confirmed exit. Exit without handoff is incomplete, including exit 0. A durable handoff remains `submitted` even when its block disappears, moves or changes executors. Reports remain intact even when runtime observations change. `status` derives submission from its fresh durable-state reread after observing Rex, so a concurrent handoff wins over earlier runtime evidence. It is not an atomic Rex-and-disk snapshot.
 
-Launch preflights before reserving a name, saves a unique attempt under the session lock, releases the lock before calling Rex, and commits against the same attempt. The short launcher registers its verified block and process before `exec` replaces it with the interactive program, retaining terminal input and signals without a permanent wrapper. Uncertain delivery preserves the reservation and never automatically retries. A delayed child may still register against that same reservation. Worker reports and handoffs verify that Rex still observes the launched process in the same server instance; unavailable evidence refuses the report rather than guessing. Already-running coordinators are adopted without claiming this launch-time process guarantee.
+`spawn` preflights before reserving a name, saves a unique attempt under the session lock, releases the lock before calling Rex, and commits against the same attempt. The short launcher registers its verified block and process before `exec` replaces it with the interactive program, retaining terminal input and signals without a permanent wrapper. Uncertain delivery preserves the reservation and never automatically retries. A delayed child may still register against that same reservation.
+
+`spawn`, `report` and `done` require Rex to observe the launched process in the same server instance. An exited or replaced coordinator cannot reserve a worker name or open a worker window. Older format-1 coordinators without a recorded PID retain their original block-based checks.
 
 `spawn` explicitly forwards the caller's PATH, HOME and XDG_STATE_HOME, plus the verified REX_SERVER endpoint. It prepends this binary's directory to PATH so startup instructions can find it. `run` explicitly forwards PATH so commands and their subprocesses resolve the caller's tools. Neither command copies the full caller environment. These values are persisted by Rex; credentials must not be embedded in them. No secret environment variable is added to a terminal's saved configuration by this CLI.
 

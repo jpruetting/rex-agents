@@ -6,12 +6,11 @@ Agents use the CLI. People use Rex and the original agent conversation. Use `rex
 
 Announce the objective in the original chat. A window is a Rex tab; the main block is the agent's original terminal pane. Never borrow another block's REX_BLOCK. This development version supports one goal per Rex session; completing a handoff does not reset the team or free worker names.
 
-If `rex-agents session new` launched you, it already ran `init`. Start at `context` and use the recorded goal. Otherwise, adopt the existing session with `init` first. If either step fails, stop before launching workers and diagnose the mismatch. This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
+`rex-agents session new GOAL` starts a separate team in the current project directory. It registers the coordinator before launching the configured agent. In that new terminal, read `context` first and use the recorded goal. If the lookup fails or the role isn't `coordinator`, stop before launching workers and check the original terminal. Never start another session to repair a failed lookup.
+
+This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
 
 ```sh
-# Only when adopting an existing session:
-rex-agents init 'Find why checkout is slow; measure only'
-
 rex-agents context --json
 snapshot=$(rex-agents status --json)
 cursor=$(printf '%s' "$snapshot" | jq -er '.data.last_event_id')
@@ -54,7 +53,7 @@ Handle each result before continuing the example. Report meaningful phase change
 
 ## Share evidence across working directories
 
-`init` creates one private directory per session. `context --json` shows it as `data.artifacts_dir`, or `null` if unavailable. `rex-agents artifact path` prints just the absolute path. Neither lookup creates anything. If the directory is missing, ask the original coordinator to repeat `init` with the same goal. This preserves existing files and history.
+`session new` creates one private directory per session. `context --json` shows it as `data.artifacts_dir`, or `null` if unavailable. `rex-agents artifact path` prints just the absolute path. Neither lookup creates anything. If the directory is missing, share the diagnostic with the coordinator and ask the owner to restore that session's directory before sharing files.
 
 Use ordinary file tools there. Reserve a unique name with `mktemp` so concurrent writers cannot overwrite each other. For example, to share a finished trace:
 
@@ -76,6 +75,8 @@ Announce the path in `send`, `report` or `done` only after the write succeeds. A
 
 ## Recovery and limits
 
-An uncertain launch retains its name and attempt. Do not retry automatically. Inspect `rex-agents status`, the named Rex window and its main-block process. A worker that exits even with 0 without `done` is incomplete. Missing splits are not missing workers. A restored shell is not a recovered executor. Relaunch only after the person authorizes replacing live work, using a new name and preserving history. Never paste into an unknown foreground program. A coordinator restart in the same main block can repeat `init` with the same goal and resume its saved cursor. A moved/missing coordinator needs manual recovery, not a forged identity.
+An uncertain worker launch retains its name and attempt. Do not retry automatically. Inspect `rex-agents status`, the named Rex window and its main-block process. A worker that exits even with 0 without `done` is incomplete. Missing splits are not missing workers. A restored shell is not a recovered executor. Relaunch only after the person authorizes replacing live work, using a new name and preserving history. Never paste into an unknown foreground program.
+
+If the original coordinator is still running, verify `context` and `status` before resuming its saved cursor. An exited coordinator cannot restart in place. Inspect `status` from a remaining team member or review the saved state and evidence. Check for live work and ask the person before starting a separate team.
 
 One-shot foreground waits suit buffered agent tools. Coordinator-only `rex-agents wait --follow --json` is for a streaming consumer; it includes progress and a final timeout record, with a total deadline. Do not interpret end of stream as success. No skill files, provider settings or recovery policies are installed implicitly. Keep credentials out of goals, tasks, messages, arguments and evidence. State is private plaintext for the same local OS user, not an agent sandbox.

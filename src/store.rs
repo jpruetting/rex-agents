@@ -70,7 +70,7 @@ impl State {
                 "Ambiguous registered identity; preserve state and inspect session.json",
             ));
         }
-        name.ok_or_else(|| Error::new("identity", "This main block is not registered here; run init in the coordinator's original block, or context in a launched worker"))
+        name.ok_or_else(|| Error::new("identity", "This main block is not registered here; return to the original coordinator or worker window and check rex-agents context"))
     }
 }
 
@@ -80,32 +80,36 @@ pub struct Store {
 }
 
 pub enum OpenMode {
-    Init,
+    Create,
     Read,
     Update,
 }
 
 pub fn state_base() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
-        && path.is_absolute()
-    {
-        return Ok(path);
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
         .ok_or_else(|| Error::new("state", "Set an absolute HOME or XDG_STATE_HOME"))?;
-    Ok(home.join(".local/state"))
+    if base.to_str().is_none() {
+        return Err(Error::new(
+            "state",
+            "Set a UTF-8 state path via XDG_STATE_HOME or HOME",
+        ));
+    }
+    Ok(base)
 }
 
 fn missing(path: &Path) -> Error {
-    Error::new(
-        "state",
-        format!(
-            "{} is missing; ask the original coordinator to run rex-agents init with the same goal",
-            path.display()
-        ),
-    )
+    let help = if path.ends_with("artifacts") {
+        "ask the owner to restore this session's artifacts from backup or recreate the empty directory with mode 0700"
+    } else {
+        "check the original Rex session and state location; restore missing state from backup. `rex-agents session new` starts a separate team"
+    };
+    Error::new("state", format!("{} is missing; {help}", path.display()))
 }
 
 fn check_dir(path: &Path) -> Result<fs::Metadata> {
@@ -147,32 +151,31 @@ fn check_file(path: &Path, allow_missing: bool) -> Result<()> {
 impl Store {
     pub fn open(session: &str, mode: OpenMode) -> Result<Self> {
         crate::rex::full_id(session, "session")?;
-        let base = state_base()?;
-        if base.to_str().is_none() {
-            return Err(Error::new(
-                "state",
-                "Set a UTF-8 state path via XDG_STATE_HOME or HOME",
-            ));
+        let mut dir = state_base()?;
+        let create = matches!(mode, OpenMode::Create);
+        if create {
+            fs::create_dir_all(&dir)?;
         }
-        let init = matches!(mode, OpenMode::Init);
-        if init {
-            fs::create_dir_all(&base)?;
-        }
-        let mut dir = base;
         for part in ["rex-agents", "sessions", session] {
             dir.push(part);
-            if init {
-                create_dir_if_missing(&dir)?;
+            if create && !create_dir_if_missing(&dir)? && part == session {
+                return Err(Error::new(
+                    "conflict",
+                    format!(
+                        "Session directory {} already exists; refusing to reuse it",
+                        dir.display()
+                    ),
+                ));
             }
             check_dir(&dir)?;
         }
         let lock_path = dir.join("session.lock");
-        check_file(&lock_path, init)?;
+        check_file(&lock_path, create)?;
         let read_only = matches!(mode, OpenMode::Read);
         let lock = OpenOptions::new()
             .read(true)
             .write(!read_only)
-            .create(init)
+            .create_new(create)
             .truncate(false)
             .mode(0o600)
             .open(lock_path)?;
@@ -182,20 +185,15 @@ impl Store {
             lock.lock()?;
         }
         let path = dir.join("session.json");
-        check_file(&path, init)?;
+        check_file(&path, create)?;
         Ok(Self { path, _lock: lock })
     }
 
-    pub fn initialize(&self, new_state: Option<&State>) -> Result<PathBuf> {
+    pub fn initialize(&self, state: &State) -> Result<()> {
         let dir = self.path.with_file_name("artifacts");
-        let created = create_dir_if_missing(&dir)?;
-        let result = self.artifacts_dir().and_then(|dir| {
-            if let Some(state) = new_state {
-                self.save(state)?;
-            }
-            Ok(dir)
-        });
-        if created && result.is_err() {
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let result = self.artifacts_dir().and_then(|_| self.save(state));
+        if result.is_err() {
             // Roll back only the empty directory we just created, never evidence.
             let _ = fs::remove_dir(&dir);
         }

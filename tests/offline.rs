@@ -33,6 +33,8 @@ fn embedded_guide_works_without_rex_and_matches_binary() {
 fn missing_identity_and_usage_are_machine_readable() {
     for (args, code, error) in [
         (vec!["context", "--json"], 1, "identity"),
+        (vec!["init", "goal", "--json"], 2, "usage"),
+        (vec!["session", "adopt", "goal", "--json"], 2, "usage"),
         (vec!["session", "new", "--json"], 2, "usage"),
         (vec!["session", "new", "  ", "--json"], 2, "usage"),
         (vec!["artifact", "path", "--json"], 1, "identity"),
@@ -107,6 +109,9 @@ fn session_new_preflights_only_the_user_config_before_contacting_rex() {
 }
 
 fn fixture(dir: &Path) -> impl Fn(&[&str]) -> Command + '_ {
+    let config = dir.join(".config/rex-agents/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(config, "executable = '/usr/bin/true'").unwrap();
     fs::write(dir.join("rex"), include_str!("fixtures/rex.sh")).unwrap();
     fs::set_permissions(dir.join("rex"), fs::Permissions::from_mode(0o700)).unwrap();
     let mut paths = vec![dir.to_path_buf()];
@@ -121,6 +126,7 @@ fn fixture(dir: &Path) -> impl Fn(&[&str]) -> Command + '_ {
             .env("REX_SERVER", "/fixture.sock")
             .env("REX_BLOCK", "block:00000000-0000-0000-0000-000000000003")
             .env("HOME", dir)
+            .env_remove("XDG_CONFIG_HOME")
             .env("XDG_STATE_HOME", "relative-is-ignored")
             .args(args);
         cmd
@@ -128,7 +134,20 @@ fn fixture(dir: &Path) -> impl Fn(&[&str]) -> Command + '_ {
 }
 
 #[test]
-fn only_init_creates_or_restores_the_shared_directory() {
+fn long_temporary_directory_does_not_limit_session_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = fixture(dir.path());
+    let deep = dir.path().join("d".repeat(120));
+    fs::create_dir(&deep).unwrap();
+    let out = command(&["session", "new", "Check startup"])
+        .env("TMPDIR", deep)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn only_a_fresh_session_creates_the_shared_directory() {
     let dir = tempfile::Builder::new()
         .prefix("team λ ")
         .tempdir()
@@ -140,16 +159,16 @@ fn only_init_creates_or_restores_the_shared_directory() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let lookup = ["artifact", "path"];
-    let initialize = ["init", "Share evidence"];
+    let new = ["session", "new", "Share evidence"];
     call(&["context"], 1);
     call(&lookup, 1);
     assert!(!dir.path().join(".local").exists());
 
-    let init = call(&initialize, 0);
-    let state = Path::new(init["data"]["state_path"].as_str().unwrap());
+    call(&new, 0);
+    let team = call(&["context"], 0);
+    let state = Path::new(team["data"]["state_path"].as_str().unwrap());
     let root = state.with_file_name("artifacts");
-    assert_eq!(init["data"]["artifacts_dir"], json!(root));
-    assert_eq!(init["data"]["reused"], false);
+    assert_eq!(team["data"]["artifacts_dir"], json!(root));
     assert_eq!(
         fs::metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
@@ -162,13 +181,20 @@ fn only_init_creates_or_restores_the_shared_directory() {
     assert_eq!(out.stdout, format!("{}\n", root.display()).as_bytes());
     assert_eq!(call(&lookup, 0)["data"], json!({"artifacts_dir":root}));
     assert_eq!(call(&["context"], 0)["data"]["artifacts_dir"], json!(root));
-    assert_eq!(call(&initialize, 0)["data"]["reused"], true);
+    // The stub returns the same receipt again. Never take over an existing team.
+    let conflict = call(&new, 1);
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already exists")
+    );
     assert_eq!(fs::read(&evidence).unwrap(), b"\0trace\xff");
 
     // A compatible pre-artifact session has the same state but no directory.
     fs::rename(&root, dir.path().join("retained")).unwrap();
     let context = call(&["context"], 0);
-    assert_eq!(context["data"]["goal"], initialize[1]);
+    assert_eq!(context["data"]["goal"], new[2]);
     assert_eq!(context["data"].get("artifacts_dir"), Some(&Value::Null));
     let error = command(&lookup).output().unwrap();
     assert_eq!(error.status.code(), Some(1));
@@ -176,21 +202,14 @@ fn only_init_creates_or_restores_the_shared_directory() {
     assert!(
         String::from_utf8(error.stderr)
             .unwrap()
-            .contains("rex-agents init")
+            .contains("restore this session's artifacts")
     );
     assert_eq!(call(&lookup, 1)["error"]["code"], "state");
-    assert_eq!(
-        call(&["init", "Other goal"], 1)["error"]["code"],
-        "conflict"
-    );
+    call(&["session", "new", "Other goal"], 1);
     assert!(!root.exists());
-    let repeated = call(&initialize, 0);
-    assert_eq!(repeated["data"]["reused"], true);
-    assert_eq!(repeated["data"]["artifacts_dir"], json!(root));
-    assert_eq!(
-        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    fs::rename(dir.path().join("retained"), &root).unwrap();
+    assert_eq!(call(&["context"], 0), team);
+    assert_eq!(fs::read(&evidence).unwrap(), b"\0trace\xff");
     assert_eq!(fs::read(state).unwrap(), original);
 
     let lock = state.with_file_name("session.lock");
@@ -198,32 +217,40 @@ fn only_init_creates_or_restores_the_shared_directory() {
     call(&["context"], 0);
     call(&lookup, 0);
     fs::remove_file(&lock).unwrap();
-    call(&["context"], 1);
+    let missing = call(&["context"], 1);
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("session.lock")
+    );
     call(&lookup, 1);
+    call(&new, 1);
     assert!(!lock.exists());
+    assert_eq!(fs::read(state).unwrap(), original);
 }
 
 #[test]
 fn unsafe_artifact_paths_do_not_block_context_or_get_replaced() {
-    use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let command = fixture(dir.path());
-    let initialize = ["init", "Keep evidence private"];
-    let out = command(&initialize).output().unwrap();
-    let init: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let root = Path::new(init["data"]["artifacts_dir"].as_str().unwrap());
+    let out = command(&["session", "new", "Keep evidence private"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = command(&["context"]).output().unwrap();
+    let team: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let root = Path::new(team["data"]["artifacts_dir"].as_str().unwrap());
     let check = || {
         let out = command(&["context"]).output().unwrap();
         assert!(out.status.success());
         let context: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(context["data"]["name"], "coordinator");
         assert!(context["data"]["artifacts_dir"].is_null());
-        for args in [initialize, ["artifact", "path"]] {
-            let out = command(&args).arg("--json").output().unwrap();
-            assert_eq!(out.status.code(), Some(1));
-            let error: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(error["error"]["code"], "state");
-        }
+        let out = command(&["artifact", "path", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "state");
     };
     for mode in [0o755, 0o500, 0o000] {
         fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
@@ -234,18 +261,6 @@ fn unsafe_artifact_paths_do_not_block_context_or_get_replaced() {
         );
     }
     fs::remove_dir(root).unwrap();
-    let mut masked = command(&initialize);
-    // SAFETY: umask is async-signal-safe and affects only this child.
-    unsafe {
-        masked.pre_exec(|| {
-            libc::umask(0o777);
-            Ok(())
-        });
-    }
-    let out = masked.output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8(out.stderr).unwrap().contains("umask"));
-    assert!(!root.exists());
     symlink(dir.path(), root).unwrap();
     check();
     assert!(root.is_symlink());
@@ -255,27 +270,28 @@ fn unsafe_artifact_paths_do_not_block_context_or_get_replaced() {
     assert_eq!(fs::read(root).unwrap(), b"preserve");
 }
 
-// APFS does not accept invalid UTF-8 filenames.
-#[cfg(target_os = "linux")]
 #[test]
 fn failed_initial_save_leaves_no_new_artifacts_directory() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let dir = tempfile::tempdir().unwrap();
     let command = fixture(dir.path());
-    // The project path cannot be serialized into session.json.
-    let invalid = dir.path().join(OsStr::from_bytes(b"project-\xff"));
-    fs::create_dir(&invalid).unwrap();
-    let out = command(&["init", "Share evidence"])
-        .current_dir(invalid)
+    // Force a write error after directory creation, not a preflight failure.
+    let out = command(&["session", "new", "Share evidence", "--json"])
+        .env("FIXTURE_FAIL_SAVE", "1")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "launcher", "{error}");
     let sessions = dir.path().join(".local/state/rex-agents/sessions");
-    for entry in fs::read_dir(sessions).unwrap() {
-        let path = entry.unwrap().path();
-        assert!(!path.join("session.json").exists());
-        assert!(!path.join("artifacts").exists());
-    }
+    let path = fs::read_dir(sessions)
+        .unwrap_or_else(|e| panic!("{e}: {error}"))
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(path.join("session.lock").exists());
+    assert!(!path.join("session.json").exists());
+    assert!(!path.join("artifacts").exists());
 }
 
 #[test]
@@ -284,7 +300,7 @@ fn non_utf8_state_base_returns_json_before_writing() {
     let dir = tempfile::tempdir().unwrap();
     let command = fixture(dir.path());
     let invalid = dir.path().join(OsStr::from_bytes(b"state-\xff"));
-    let out = command(&["init", "Share evidence", "--json"])
+    let out = command(&["session", "new", "Share evidence", "--json"])
         .env("XDG_STATE_HOME", &invalid)
         .output()
         .unwrap();
@@ -299,13 +315,18 @@ fn non_utf8_state_base_returns_json_before_writing() {
 fn durable_history_survives_concurrent_commands_and_refuses_resets() {
     let dir = tempfile::tempdir().unwrap();
     let command = fixture(dir.path());
-    let init = command(&["init", "Synthetic state contract", "--json"])
-        .output()
-        .unwrap();
-    assert!(init.status.success());
-    let init: Value = serde_json::from_slice(&init.stdout).unwrap();
-    let state_path = PathBuf::from(init["data"]["state_path"].as_str().unwrap());
+    let new = ["session", "new", "Synthetic state contract"];
+    let out = command(&new).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let context = command(&["context", "--json"]).output().unwrap();
+    let team: Value = serde_json::from_slice(&context.stdout).unwrap();
+    let state_path = PathBuf::from(team["data"]["state_path"].as_str().unwrap());
     assert!(state_path.starts_with(dir.path().join(".local/state/rex-agents")));
+    // Existing format-1 coordinators have no recorded launcher PID.
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    legacy["members"]["coordinator"]["launch"] = json!("adopted");
+    legacy["members"]["coordinator"]["executor_pid"] = Value::Null;
+    fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     for args in [vec!["report", ""], vec!["send", "unknown", "test"]] {
         let out = command(&args).arg("--json").output().unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -376,12 +397,8 @@ fn durable_history_survives_concurrent_commands_and_refuses_resets() {
         assert_eq!(records[2]["after"], 13);
     }
     assert_eq!(
-        command(&["init", "Changed goal"])
-            .output()
-            .unwrap()
-            .status
-            .code(),
-        Some(1)
+        state["members"]["coordinator"],
+        legacy["members"]["coordinator"]
     );
     for bad in [
         b"{broken".as_slice(),
@@ -389,10 +406,10 @@ fn durable_history_survives_concurrent_commands_and_refuses_resets() {
         b"{}".as_slice(),
     ] {
         fs::write(&state_path, bad).unwrap();
-        let out = command(&["init", "Synthetic state contract"])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(1));
+        for args in [&new[..], &["send", "coordinator", "keep state"]] {
+            let out = command(args).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+        }
         assert_eq!(fs::read(&state_path).unwrap(), bad);
     }
 }

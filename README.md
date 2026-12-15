@@ -1,21 +1,21 @@
 # rex-agents
 
-**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI for coordinating local coding agents in a new or existing Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
+**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI that starts your preferred local coding agent in a new Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
 
 This **0.1.0 source beta** is for supervised local testing on Linux x86-64 and macOS arm64. Start with the scripted demo. Real providers and visible Mac tab indicators still need testing. Detached tools save their reports but cannot update native Program Status. There is no hosted service, telemetry or background daemon.
 
 ## Try the two-worker demo without an account
 
-Use Rust 1.89 and [Rex](https://www.superlogical.com/rex/docs/what-is-rex) 1.0.1 (control API revision 31). The optional demo also uses `jq`. Open a **fresh local session in Rex** and run these commands from the repository root in its first terminal:
+Use Rust 1.89 and [Rex](https://www.superlogical.com/rex/docs/what-is-rex) 1.0.1 (control API revision 31). The optional demo also uses `jq`. With a local Rex server running, run these commands from the repository root:
 
 ```sh
 cargo build --locked
 sh examples/checkout.sh
 ```
 
-Your original tab should stay active. Look for `client` and `server` tabs, each with a measurement split. The scripted workers ask which dataset to use, receive separate answers and submit their results. Inspect the splits for synthetic evidence. These are sample messages, not real timing measurements.
+Open the session printed by the demo. Look for `client` and `server` tabs, each with a measurement split. The scripted workers ask which dataset to use, receive separate answers and submit their results. Inspect the splits for synthetic evidence. These are sample messages, not real timing measurements.
 
-The demo leaves its tabs and local history in place. Use a new session for each run. To test without touching any open session, use the [isolated suite](#run-the-isolated-suite) instead.
+Each run uses a temporary config to start a scripted coordinator in a new session. It leaves its tabs and local history in place. To test on disposable servers, use the [isolated suite](#run-the-isolated-suite) instead.
 
 ## Try an interactive agent
 
@@ -35,7 +35,6 @@ On macOS and Linux, create **`~/.config/rex-agents/config.toml`** once. If `XDG_
 
 ```toml
 executable = "agent"
-args = ["Run `rex-agents context --json` and follow the goal and any guidance it returns. See `rex-agents skill show` for the workflow."]
 ```
 
 With local Rex running, run one command from the project directory, inside or outside Rex:
@@ -44,17 +43,21 @@ With local Rex running, run one command from the project directory, inside or ou
 rex-agents session new 'Find why checkout is slow; measure only'
 ```
 
-Open the returned session ID in Rex. Your current session and focus stay where they are. The new terminal runs `init` before starting your agent, so `rex-agents context --json` and `rex-agents artifact path` work immediately. If setup fails, the agent doesn't start. Inspect the retained terminal before trying again.
+Open the returned session ID in Rex. Your current session and focus stay where they are. `session new` registers the coordinator, saves the goal and creates the shared artifact directory before starting your agent. If setup fails, the agent doesn't start. Inspect the retained terminal before trying again.
 
-For another CLI, set `executable` to `"claude"`, `"opencode"` or an absolute path. Adapt `args` to that program's interactive syntax, or omit it to start with no arguments. The Cursor example uses an ordinary initial prompt. The goal lives in `context`; the launcher never appends a prompt or changes permissions. Each argument is literal, with no shell expansion. The launcher reads no checkout configuration.
+The minimal config starts an interactive CLI with no arguments. Ask the agent to run `rex-agents context --json` to read the goal. To have Cursor start with that request each time, add this optional line to the same file:
 
-### Adopt an existing session instead
+```toml
+args = ["Run `rex-agents context --json` and follow the goal and any guidance it returns. See `rex-agents skill show` for the workflow."]
+```
 
-If your agent is already running in Rex, it can use `rex-agents init 'Find why checkout is slow; measure only'` in its main block without any config file. For example, try this prompt in a disposable project:
+For another CLI, set `executable` to `"claude"`, `"opencode"` or an absolute path. Remove `args` or adapt it to that program's interactive syntax. Arguments are literal. The launcher never appends the goal, evaluates shell syntax, changes permissions or searches the checkout for config.
+
+For example, try this follow-up in a disposable project:
 
 > Read `rex-agents skill show`. Find out why checkout is slow. Have one agent measure the client and another measure the server. Don't edit anything. Keep me posted and come back with evidence.
 
-Either way, this development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows and their normal interactive permissions. Built-in worker launchers select `claude`, `codex`, or Cursor's `agent` command and supply a startup prompt to read their assignment. Provider execution needs that provider's normal installation and account. Custom launchers work through `-- COMMAND ...` without shell interpolation. A shared checkout is not isolation.
+This development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows and their normal interactive permissions. Built-in worker launchers select `claude`, `codex`, or Cursor's `agent` command and supply a startup prompt to read their assignment. Provider execution needs that provider's normal installation and account. Custom launchers work through `-- COMMAND ...` without shell interpolation. A shared checkout is not isolation.
 
 The version-matched guide is embedded in the binary. An optional discoverable skill is supplied in `skills/coordinating-rex-agents/SKILL.md`; installation is manual and requires choosing the provider's skill directory. Inspect any existing experimental `rex-agents` skill first. No command installs a skill, edits provider settings, or overwrites an existing guide.
 
@@ -87,9 +90,11 @@ The trust boundary is the **same local OS user**, with shared files and ordinary
 
 State lives at `$XDG_STATE_HOME/rex-agents/sessions/<session-id>/session.json`. If XDG is absent, empty or relative, the base is `$HOME/.local/state`. State files use 0600, owned directories use 0700, and state writes use an OS lock and same-directory atomic replacement. Unknown/prototype/newer or unreadable formats fail without resetting state. This project has no prototype state sample from which to implement a safe migration.
 
-`init` creates a private `artifacts/` directory beside `session.json`. Every agent in that session can run `rex-agents artifact path` from any checkout and use ordinary file tools there. The [guide](guide.md#share-evidence-across-working-directories) shows how to reserve a unique filename and share the finished file. Files remain after tabs close. If the directory is missing, only the original coordinator can restore it by repeating `init` with the same goal. This preserves existing evidence and history.
+`session new` creates a private `artifacts/` directory beside `session.json`. Every agent in that session can run `rex-agents artifact path` from any checkout and use ordinary file tools there. The [guide](guide.md#share-evidence-across-working-directories) shows how to reserve a unique filename and share the finished file. Files remain after tabs close. If the directory is missing, verify the session and path with `rex-agents context --json`. Restore the directory from backup or, if you need an empty one, recreate only `artifacts/` with mode 0700. Neither lookup repairs state. Starting another session creates a separate team.
 
-To recover, retain the state and visible evidence. Restart a coordinator only in its original main block and repeat the same `init` goal. Inspect uncertain workers before asking the person to authorize a newly named replacement. Do not edit or erase history to free a name. To uninstall, use `cargo uninstall rex-agents`; state and Rex tabs remain. Delete that state only after reviewing retained evidence and explicitly choosing to remove it.
+If the coordinator is still running, resume with `context` and `status` in its original main block. If it exited, Rex retains that terminal for inspection. A replacement process cannot launch workers or submit a handoff as that coordinator. Check `status` from a remaining team member or inspect the saved state and evidence. There is no in-place restart. Confirm which work is still live before authorizing a separate team.
+
+To uninstall, use `cargo uninstall rex-agents`; state and Rex tabs remain. Delete that state only after reviewing retained evidence and explicitly choosing to remove it.
 
 ## Publication stays opt-in
 

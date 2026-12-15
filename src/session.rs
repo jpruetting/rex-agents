@@ -1,4 +1,7 @@
-use crate::{Error, Result, init, rex};
+use crate::{
+    Error, Result, rex,
+    store::{self, Member, OpenMode, State, Store},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -9,7 +12,7 @@ use std::{
     net::Shutdown,
     os::unix::{
         fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
+        net::{SocketAddr, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -100,19 +103,21 @@ pub fn new(goal: String) -> Result<Receipt> {
     let config = config()?;
     let project = env::current_dir()?;
     let binary = env::current_exe()?;
-    if project.to_str().is_none()
-        || binary.to_str().is_none()
-        || crate::store::state_base()?.to_str().is_none()
-    {
+    store::state_base()?;
+    if project.to_str().is_none() || binary.to_str().is_none() {
         return Err(Error::new(
             "launcher",
-            "Rex requires UTF-8 project, binary and state paths",
+            "Rex requires UTF-8 project and binary paths",
         ));
     }
     let server = rex::server()?;
-    let dir = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
+    let mut temp = tempfile::Builder::new();
+    temp.permissions(fs::Permissions::from_mode(0o700));
+    let mut dir = temp.tempdir()?;
+    // A valid TMPDIR can exceed the platform's Unix socket pathname limit.
+    if SocketAddr::from_pathname(dir.path().join("start")).is_err() {
+        dir = temp.tempdir_in("/tmp")?;
+    }
     let socket = dir.path().join("start");
     let listener = UnixListener::bind(&socket)?;
     listener.set_nonblocking(true)?;
@@ -235,6 +240,33 @@ pub fn start(socket: &Path) -> Result<()> {
     result
 }
 
+fn register(id: rex::Identity, project: PathBuf, goal: String) -> Result<()> {
+    let coordinator = Member {
+        task: goal.clone(),
+        attempt: uuid::Uuid::new_v4().to_string(),
+        block_id: Some(id.block_id),
+        window_id: Some(id.window_id),
+        executor_pid: Some(std::process::id()),
+        server_instance: id.instance_id,
+        phase: "working".into(),
+        latest: String::new(),
+        handoff: None,
+        launch: "registered".into(),
+    };
+    let mut state = State {
+        format_version: store::FORMAT,
+        session_id: id.session_id,
+        host_id: id.host_id,
+        project,
+        goal: goal.clone(),
+        members: [("coordinator".into(), coordinator)].into(),
+        events: vec![],
+        last_event_id: 0,
+    };
+    state.event("coordinator", "coordinator", "init", &goal);
+    Store::open(&state.session_id, OpenMode::Create)?.initialize(&state)
+}
+
 fn initialize_and_exec(launch: Launch, stream: &mut UnixStream) -> Result<()> {
     let id = rex::identity()?;
     if id.instance_id != launch.instance_id
@@ -248,7 +280,7 @@ fn initialize_and_exec(launch: Launch, stream: &mut UnixStream) -> Result<()> {
             "New terminal or working directory differs from the launch request",
         ));
     }
-    init(id, launch.goal)?;
+    register(id, launch.project, launch.goal)?;
     let program = launch.config.executable;
     let args = std::iter::once(&program)
         .chain(&launch.config.args)
