@@ -1,0 +1,881 @@
+//! Opt-in tests. Every test owns a child server on a private socket, never the user's.
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const CLI: &str = env!("CARGO_BIN_EXE_rex-agents");
+
+struct Rex {
+    dir: tempfile::TempDir,
+    server: Child,
+    socket: PathBuf,
+    block: String,
+    session: String,
+}
+
+impl Rex {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("server.sock");
+        let config = dir.path().join("init.lua");
+        fs::write(&config, "-- No user configuration\n").unwrap();
+        let log = fs::File::create(dir.path().join("server.log")).unwrap();
+        let server = Command::new("rex")
+            .args(["server", "run", "--listen"])
+            .arg(&socket)
+            .arg("--state-dir")
+            .arg(dir.path().join("rex-state"))
+            .args(["--restore=false", "--config"])
+            .arg(config)
+            .env_remove("REX_SERVER")
+            .env_remove("REX_BLOCK")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("Install Rex 1.0.1 on PATH for this opt-in suite");
+        let mut rex = Self {
+            dir,
+            server,
+            socket,
+            block: String::new(),
+            session: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rex.socket.exists() {
+            assert!(
+                rex.server.try_wait().unwrap().is_none(),
+                "Isolated server failed"
+            );
+            assert!(Instant::now() < deadline, "Server start timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let who = rex.rex(&["whoami", "--json"]);
+        assert_eq!(
+            who["pid"].as_u64(),
+            Some(rex.server.id().into()),
+            "Endpoint must be our child server"
+        );
+        assert_eq!(who["rex_version"], "1.0.1");
+        assert_eq!(who["api_revision"], 31);
+        let new = rex.rex(&[
+            "new",
+            "synthetic-checkout",
+            "--keep-open",
+            "--shell=none",
+            "--json",
+            "--",
+            "/bin/sleep",
+            "120",
+        ]);
+        rex.block = new["initial_windows"][0]["block_ids"][0]
+            .as_str()
+            .unwrap()
+            .into();
+        rex.session = new["session_id"].as_str().unwrap().into();
+        rex
+    }
+
+    fn rex(&self, args: &[&str]) -> Value {
+        let out = Command::new("rex")
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["--autostart=false", "--timeout", "3s"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "rex: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn command(&self, block: &str, args: &[&str]) -> Command {
+        let mut cmd = Command::new(CLI);
+        cmd.current_dir(self.dir.path())
+            .env("REX_SERVER", &self.socket)
+            .env("REX_BLOCK", block)
+            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .args(args)
+            .arg("--json");
+        cmd
+    }
+
+    fn call(&self, block: &str, args: &[&str]) -> Value {
+        let out = self.command(block, args).output().unwrap();
+        decode(out, 0)
+    }
+
+    fn spawn(&self, name: &str, command: &[&str]) -> Command {
+        let mut cmd = self.command(&self.block, &["spawn", name, "Measure only. Do not edit."]);
+        cmd.arg("--").args(command);
+        cmd
+    }
+
+    fn status(&self) -> Value {
+        self.call(&self.block, &["status"])["data"].clone()
+    }
+
+    fn until(&self, condition: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = self.status();
+            if condition(&status) {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "Condition timed out: {status:#}");
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+impl Drop for Rex {
+    fn drop(&mut self) {
+        // Setup can unwind before the PID and protocol checks finish. Only a
+        // verified fixture has an initial block; otherwise target the child alone.
+        if !self.block.is_empty() && self.server.try_wait().is_ok_and(|s| s.is_none()) {
+            let _ = Command::new("rex")
+                .arg("-S")
+                .arg(&self.socket)
+                .args(["--autostart=false", "--timeout", "3s", "server", "stop"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        } else {
+            let _ = self.server.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.server.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.server.kill(); // Last resort targets only the owned child handle.
+        let _ = self.server.wait();
+    }
+}
+
+fn decode(out: Output, code: i32) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.stdout.contains(&0x1b),
+        "OSC must not enter machine output"
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn synthetic_checkout_question_reply_progress_and_handoff() {
+    let rex = Rex::new();
+    let init = rex.call(
+        &rex.block,
+        &["init", "Find why checkout is slow; measure only"],
+    );
+    let path = PathBuf::from(init["data"]["state_path"].as_str().unwrap());
+    assert!(!path.starts_with(env!("CARGO_MANIFEST_DIR")));
+    assert_eq!(
+        rex.call(
+            &rex.block,
+            &["init", "Find why checkout is slow; measure only"]
+        )["data"]["reused"],
+        true
+    );
+    let before = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/worker.sh");
+    let mut client = rex
+        .spawn(
+            "client",
+            &["/bin/sh", fixture.to_str().unwrap(), CLI, "client"],
+        )
+        .spawn()
+        .unwrap();
+    let mut server = rex
+        .spawn(
+            "server",
+            &["/bin/sh", fixture.to_str().unwrap(), CLI, "server"],
+        )
+        .spawn()
+        .unwrap();
+    assert!(client.wait().unwrap().success());
+    assert!(server.wait().unwrap().success());
+    let blocked = rex.until(|s| {
+        s["members"]["client"]["phase"] == "blocked" && s["members"]["server"]["phase"] == "blocked"
+    });
+    assert_ne!(
+        blocked["members"]["client"]["block_id"],
+        blocked["members"]["server"]["block_id"]
+    );
+    let after = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(before["active_window_id"], after["active_window_id"]);
+    assert_eq!(
+        before["windows"][0]["focused_block_id"],
+        after["windows"][0]["focused_block_id"]
+    );
+    let event = rex.call(&rex.block, &["wait", "server", "--for", "0s"]);
+    assert_eq!(event["data"]["event"]["kind"], "blocked");
+    let event_id = event["data"]["event"]["id"].as_u64().unwrap().to_string();
+    let replay = rex.call(&rex.block, &["wait", "server", "--for", "0s"]);
+    assert_eq!(replay, event);
+    decode(
+        rex.command(
+            &rex.block,
+            &["wait", "server", "--after", &event_id, "--for", "0s"],
+        )
+        .output()
+        .unwrap(),
+        5,
+    );
+    for name in ["client", "server"] {
+        let sent = rex.call(&rex.block, &["send", name, "Use synthetic-checkout"]);
+        assert_eq!(sent["data"]["delivery"], "queued");
+    }
+    let final_state = rex.until(|s| {
+        s["members"]["client"]["phase"] == "done" && s["members"]["server"]["phase"] == "done"
+    });
+    assert_eq!(final_state["presentation"]["status"], "limited");
+    for name in ["client", "server"] {
+        assert!(
+            final_state["members"][name]["handoff"]
+                .as_str()
+                .unwrap()
+                .contains("changed files: none")
+        );
+        let block = final_state["members"][name]["block_id"].as_str().unwrap();
+        let mut nested = rex.command(block, &["spawn", "nested", "not allowed"]);
+        nested.args(["--", "true"]);
+        let denied = decode(nested.output().unwrap(), 1);
+        assert_eq!(denied["error"]["code"], "authority");
+    }
+    let completed_window = final_state["members"]["server"]["window_id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        Command::new("rex")
+            .arg("-S")
+            .arg(&rex.socket)
+            .args(["--autostart=false", "window", "close", completed_window])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let removed = rex.status();
+    assert_eq!(
+        removed["runtime"]["server"]["activity"],
+        "missing_or_moved_main_block"
+    );
+    assert_eq!(removed["runtime"]["server"]["outcome"], "submitted");
+    assert_eq!(
+        removed["members"]["server"]["handoff"],
+        final_state["members"]["server"]["handoff"]
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn lifecycle_failures_argv_and_state_refusal() {
+    let rex = Rex::new();
+    let init = rex.call(&rex.block, &["init", "Synthetic failure controls"]);
+    let missing = decode(
+        rex.spawn("retryable", &["/definitely/missing/program"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(missing["error"]["code"], "launcher");
+    assert!(
+        rex.status()["members"]["retryable"].is_null(),
+        "Preflight must not reserve a name"
+    );
+    decode(rex.spawn("retryable", &["true"]).output().unwrap(), 0);
+    let status = rex.until(|s| s["runtime"]["retryable"]["activity"] == "exited");
+    assert_eq!(status["runtime"]["retryable"]["outcome"], "incomplete");
+    assert!(status["members"]["retryable"]["handoff"].is_null());
+    let exited_block = status["members"]["retryable"]["block_id"].as_str().unwrap();
+    let late = decode(
+        rex.command(
+            exited_block,
+            &["done", "Late handoff from a replacement shell"],
+        )
+        .output()
+        .unwrap(),
+        1,
+    );
+    assert_eq!(late["error"]["code"], "executor_changed");
+    assert!(rex.status()["members"]["retryable"]["handoff"].is_null());
+    let duplicate = decode(rex.spawn("retryable", &["true"]).output().unwrap(), 1);
+    assert_eq!(duplicate["error"]["code"], "conflict");
+    let output_path = rex.dir.path().join("argv.txt");
+    let mut run = rex.command(&rex.block, &["run", "--name", "quoted λ"]);
+    run.args([
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"printf '%s\n' "$1" "$2" > "$3"; exit 5"#,
+        "fixture",
+        "a b",
+        "'quote' λ",
+        output_path.to_str().unwrap(),
+    ]);
+    let exited = decode(run.output().unwrap(), 5);
+    assert_eq!(exited["data"]["kind"], "child_exit");
+    assert_eq!(exited["data"]["child_exit_code"], 5);
+    assert_eq!(fs::read_to_string(output_path).unwrap(), "a b\n'quote' λ\n");
+    let follow = rex
+        .command(&rex.block, &["wait", "--follow", "--for", "0s"])
+        .output()
+        .unwrap();
+    assert_eq!(follow.status.code(), Some(5));
+    let lines: Vec<Value> = String::from_utf8(follow.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["data"]["event"]["kind"] == "started")
+    );
+    assert_eq!(lines.last().unwrap()["error"]["code"], "timeout");
+    let path = PathBuf::from(init["data"]["state_path"].as_str().unwrap());
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"{broken").unwrap();
+    assert_eq!(
+        decode(
+            rex.command(&rex.block, &["init", "Synthetic failure controls"])
+                .output()
+                .unwrap(),
+            1
+        )["error"]["code"],
+        "state"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"{broken");
+    fs::write(&path, b"{\"format_version\":99}").unwrap();
+    assert_eq!(
+        decode(rex.command(&rex.block, &["status"]).output().unwrap(), 1)["error"]["code"],
+        "state_version"
+    );
+    fs::write(&path, original).unwrap();
+}
+
+fn rex_executable() -> PathBuf {
+    let found = Command::new("sh")
+        .args(["-c", "command -v rex"])
+        .output()
+        .unwrap();
+    fs::canonicalize(String::from_utf8(found.stdout).unwrap().trim()).unwrap()
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; uses only stand-ins for provider CLIs"]
+fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rex = Rex::new();
+    rex.call(&rex.block, &["init", "Check interactive launch contracts"]);
+    // Give the launcher no path to any installed provider or account.
+    let tools = rex.dir.path().join("fixture-tools");
+    fs::create_dir(&tools).unwrap();
+    symlink(rex_executable(), tools.join("rex")).unwrap();
+    let providers = [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("cursor", "agent"),
+    ];
+    for (provider, executable) in providers {
+        let path = tools.join(executable);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+test "$#" -eq 1
+test -t 0 && test -t 1 && test -t 2 || exit 1
+name=${0##*/}
+printf '%s' "$1" > "$name.prompt"
+rex-agents context --json > "$name.context"
+rex-agents done "Scripted $name launcher" --json
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        decode(
+            rex.command(
+                &rex.block,
+                &["spawn", provider, "Read only", "--agent", provider],
+            )
+            .env("PATH", &tools)
+            .env("HOME", rex.dir.path())
+            .output()
+            .unwrap(),
+            0,
+        );
+    }
+    let status = rex.until(|s| {
+        providers
+            .iter()
+            .all(|(name, _)| s["runtime"][name]["activity"] == "exited")
+    });
+    for (provider, executable) in providers {
+        let prompt =
+            fs::read_to_string(rex.dir.path().join(format!("{executable}.prompt"))).unwrap();
+        assert!(prompt.contains("rex-agents skill show"));
+        assert!(prompt.contains("rex-agents context --json"));
+        let context: Value = serde_json::from_slice(
+            &fs::read(rex.dir.path().join(format!("{executable}.context"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(context["data"]["name"], provider);
+        assert_eq!(context["data"]["assignment"], "Read only");
+        assert_eq!(
+            status["members"][provider]["handoff"],
+            format!("Scripted {executable} launcher")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn duplicate_race_lost_response_and_unrelated_session() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rex = Rex::new();
+    rex.call(&rex.block, &["init", "Launch fault controls"]);
+    let first = rex
+        .spawn("same", &["/bin/sleep", "60"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let second = rex.spawn("same", &["/bin/sleep", "60"]).output().unwrap();
+    let first = first.wait_with_output().unwrap();
+    let codes = [first.status.code().unwrap(), second.status.code().unwrap()];
+    assert!(
+        codes == [0, 1] || codes == [1, 0],
+        "Exactly one reservation must win: {codes:?}"
+    );
+    rex.until(|s| s["members"]["same"]["block_id"].is_string());
+
+    // Lose only the creation response, after real Rex has executed the operation.
+    let wrapper = rex.dir.path().join("wrapper");
+    fs::create_dir(&wrapper).unwrap();
+    symlink(rex_executable(), wrapper.join("real-rex")).unwrap();
+    fs::write(
+        wrapper.join("rex"),
+        r#"#!/bin/sh
+case " $* " in
+  *" window new "*) "$(dirname "$0")/real-rex" "$@" >/dev/null; exit 4 ;;
+  *) exec "$(dirname "$0")/real-rex" "$@" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(wrapper.join("rex"), fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![wrapper];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let out = rex
+        .spawn("lost", &["/bin/sleep", "60"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .output()
+        .unwrap();
+    assert!(matches!(out.status.code(), Some(0 | 1)));
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    if !out.status.success() {
+        assert_eq!(response["error"]["code"], "launch_uncertain");
+    }
+    rex.until(|s| s["members"]["lost"]["block_id"].is_string());
+    assert_eq!(
+        decode(
+            rex.spawn("lost", &["/bin/sleep", "60"]).output().unwrap(),
+            1
+        )["error"]["code"],
+        "conflict"
+    );
+    let session = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    for name in ["same", "lost"] {
+        assert_eq!(
+            session["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|w| w["label"] == name)
+                .count(),
+            1
+        );
+    }
+
+    let other = rex.rex(&[
+        "new",
+        "unrelated",
+        "--keep-open",
+        "--shell=none",
+        "--json",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    let other_block = other["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .unwrap();
+    let cross = decode(
+        rex.command(other_block, &["send", "same", "must not cross sessions"])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert_eq!(cross["ok"], false);
+    rex.call(other_block, &["init", "Unrelated goal"]);
+    assert_eq!(
+        decode(
+            rex.command(other_block, &["send", "same", "must not cross sessions"])
+                .output()
+                .unwrap(),
+            2
+        )["error"]["code"],
+        "usage"
+    );
+    assert_eq!(rex.status()["members"].as_object().unwrap().len(), 3);
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn split_inherits_caller_path_not_server_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let rex = Rex::new();
+    rex.call(&rex.block, &["init", "Environment contract"]);
+    let tools = rex.dir.path().join("caller-tools");
+    fs::create_dir(&tools).unwrap();
+    let helper = tools.join("only-rex-fixture-tool");
+    fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s' 'caller PATH reached' > \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![tools];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let evidence = rex.dir.path().join("path-evidence.txt");
+    let mut run = rex.command(&rex.block, &["run"]);
+    run.env("PATH", std::env::join_paths(paths).unwrap()).args([
+        "--",
+        "/bin/sh",
+        "-c",
+        "only-rex-fixture-tool \"$1\"",
+        "fixture",
+        evidence.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        decode(run.output().unwrap(), 0)["data"]["child_exit_code"],
+        0
+    );
+    assert_eq!(fs::read_to_string(evidence).unwrap(), "caller PATH reached");
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn worker_uses_caller_home_state_fallback() {
+    let rex = Rex::new();
+    let home = rex.dir.path().join("caller-home");
+    let output = rex.dir.path().join("worker-context.json");
+    let init = decode(
+        rex.command(&rex.block, &["init", "Home fallback"])
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        Path::new(init["data"]["state_path"].as_str().unwrap())
+            .starts_with(home.join(".local/state"))
+    );
+    decode(
+        rex.spawn(
+            "home",
+            &[
+                "/bin/sh",
+                "-c",
+                "\"$1\" context --json > \"$2\"",
+                "fixture",
+                CLI,
+                output.to_str().unwrap(),
+            ],
+        )
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap(),
+        0,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let context: Value = loop {
+        if let Ok(bytes) = fs::read(&output)
+            && let Ok(value) = serde_json::from_slice(&bytes)
+        {
+            break value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Worker never produced context using the caller's HOME"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(context["data"]["name"], "home");
+    assert_eq!(context["data"]["state_path"], init["data"]["state_path"]);
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn native_status_preserves_provider_records_and_detached_reports() {
+    use std::os::unix::process::CommandExt;
+    let rex = Rex::new();
+    rex.call(&rex.block, &["init", "Program Status integration"]);
+    let message = format!("Measure λ\n\t\u{85}{}", "界".repeat(1000));
+    let script = r#"
+set -eu
+cli=$1; dir=$2
+printf '\033]7501;state=idle:app=provider:msg=UHJvdmlkZXIgcHJvbXB0\033\\'
+"$cli" report "$3" --json > "$dir/working.json"
+REX_BLOCK="$4" "$cli" report 'Wrong terminal attempt' --json > "$dir/wrong-tty.json"
+while [ ! -f "$dir/allow-blocked" ]; do sleep 0.05; done
+"$cli" report 'Needs dataset' --blocked --json > "$dir/blocked.json"
+while [ ! -f "$dir/allow-done" ]; do sleep 0.05; done
+printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
+"$cli" report 'Resuming with dataset' --json > "$dir/resumed.json"
+"$cli" done 'Measured; changed files: none; verified by fixture' --json > "$dir/done.json"
+"#;
+    decode(
+        rex.spawn(
+            "native",
+            &[
+                "/bin/sh",
+                "-c",
+                script,
+                "fixture",
+                CLI,
+                rex.dir.path().to_str().unwrap(),
+                &message,
+                &rex.block,
+            ],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    let read = |name: &str| -> Option<Value> {
+        fs::read(rex.dir.path().join(name)).ok().and_then(|bytes| {
+            assert!(!bytes.contains(&0x1b), "No OSC in redirected JSON");
+            serde_json::from_slice(&bytes).ok()
+        })
+    };
+    let observed = rex.until(|s| {
+        read("working.json").is_some_and(|report| {
+            report["data"]["native_status"]["status"] == "unavailable"
+                || s["runtime"]["native"]["program_status"]["records"]
+                    .as_array()
+                    .is_some_and(|records| records.len() == 2)
+        }) && read("wrong-tty.json").is_some()
+    });
+    let working = read("working.json").unwrap();
+    assert_eq!(
+        working["data"]["native_status"]["status"], "sent",
+        "{working}"
+    );
+    let records = observed["runtime"]["native"]["program_status"]["records"]
+        .as_array()
+        .unwrap();
+    assert_eq!(records[0]["app"], "provider");
+    assert_eq!(records[0]["state"], "idle");
+    assert_eq!(records[0]["msg"], "Provider prompt");
+    let own = &records[1];
+    assert_eq!(own["app"], "rex-agents");
+    assert_eq!(own["title"], "native");
+    assert_eq!(own["state"], "working");
+    assert!(own["progress"].is_null());
+    let native_message = own["msg"].as_str().unwrap();
+    assert!(native_message.starts_with("Measure λ   界"));
+    assert!(native_message.len() <= 2048 && native_message.len() > 2040);
+    assert!(!native_message.chars().any(char::is_control));
+    assert_eq!(observed["members"]["native"]["latest"], message);
+    assert_eq!(
+        read("working.json").unwrap()["data"]["native_status"]["status"],
+        "sent"
+    );
+    let wrong_tty = read("wrong-tty.json").unwrap();
+    assert_eq!(wrong_tty["data"]["native_status"]["status"], "unavailable");
+    assert!(
+        wrong_tty["data"]["native_status"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("does not match")
+    );
+    assert_eq!(
+        observed["runtime"]["coordinator"]["program_status"]["records"],
+        serde_json::json!([])
+    );
+    let id = own["id"].clone();
+
+    fs::write(rex.dir.path().join("allow-blocked"), "").unwrap();
+    let blocked = rex.until(|s| {
+        s["members"]["native"]["phase"] == "blocked"
+            && s["runtime"]["native"]["program_status"]["records"][1]["msg"]
+                == "Waiting for coordinator/dependency: Needs dataset"
+            && read("blocked.json").is_some()
+    });
+    let own = &blocked["runtime"]["native"]["program_status"]["records"][1];
+    assert_eq!(own["id"], id);
+    assert_eq!(
+        own["state"], "working",
+        "Dependency wait must not demand human attention"
+    );
+    assert_eq!(
+        own["msg"],
+        "Waiting for coordinator/dependency: Needs dataset"
+    );
+
+    let block = blocked["members"]["native"]["block_id"].as_str().unwrap();
+    let mut detached = rex.command(block, &["report", "Detached tool evidence"]);
+    // SAFETY: setsid is async-signal-safe and changes only this owned child.
+    unsafe {
+        detached.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let delivered = decode(detached.output().unwrap(), 0);
+    assert_eq!(delivered["data"]["native_status"]["status"], "unavailable");
+    assert!(
+        delivered["data"]["native_status"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("No controlling terminal")
+    );
+    let after_detached = rex.status();
+    assert_eq!(
+        after_detached["members"]["native"]["latest"],
+        "Detached tool evidence"
+    );
+    assert_eq!(
+        after_detached["runtime"]["native"]["program_status"]["records"][1],
+        *own
+    );
+
+    fs::write(rex.dir.path().join("allow-done"), "").unwrap();
+    let done = rex
+        .until(|s| s["runtime"]["native"]["activity"] == "exited" && read("done.json").is_some());
+    let records = done["runtime"]["native"]["program_status"]["records"]
+        .as_array()
+        .unwrap();
+    let own = records.iter().find(|record| record["id"] == id).unwrap();
+    assert_eq!(own["state"], "done", "Done survives executor exit");
+    assert_eq!(own["app"], "rex-agents");
+    assert_eq!(own["title"], "native");
+    assert_eq!(done["runtime"]["native"]["outcome"], "submitted");
+    assert_eq!(
+        read("resumed.json").unwrap()["data"]["native_status"]["status"],
+        "sent"
+    );
+    assert_eq!(read("done.json").unwrap()["data"]["verified"], false);
+
+    decode(
+        rex.spawn(
+            "failure",
+            &[
+                "/bin/sh",
+                "-c",
+                "\"$1\" report 'Measurement failed' --failed --json",
+                "fixture",
+                CLI,
+            ],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    let failed = rex.until(|s| s["runtime"]["failure"]["activity"] == "exited");
+    assert_eq!(failed["members"]["failure"]["phase"], "failed");
+    assert_eq!(
+        failed["runtime"]["failure"]["program_status"]["records"][0]["state"],
+        "error"
+    );
+    assert!(failed["members"]["failure"]["handoff"].is_null());
+
+    // A background tool with a controlling terminal differs from a detached
+    // tool. TOSTOP must never suspend the reporter while it owns the state lock.
+    let background = r#"
+set -eu
+set -m
+stty tostop
+"$1" report 'Background evidence' --json > "$2/background.json" &
+bg=$!
+wait "$bg"
+stty -tostop
+"#;
+    decode(
+        rex.spawn(
+            "background",
+            &[
+                "/bin/sh",
+                "-c",
+                background,
+                "fixture",
+                CLI,
+                rex.dir.path().to_str().unwrap(),
+            ],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let background = loop {
+        if let Some(report) = read("background.json") {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Background reporter stopped or hung before returning JSON"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(background["data"]["native_status"]["status"], "sent");
+    let mut sender = rex
+        .command(
+            &rex.block,
+            &["send", "background", "Lock remains available"],
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    loop {
+        if let Some(status) = sender.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Background terminal write retained the team lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}

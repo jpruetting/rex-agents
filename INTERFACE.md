@@ -1,0 +1,74 @@
+# CLI contract, schema 1
+
+`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work outside Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31, full canonical IDs and registered main-block membership. `init` registers the existing coordinator; only the private launcher registers a reserved worker. No command creates a Rex session.
+
+## Commands compose without terminal input
+
+| Command | Data returned with `--json` |
+| --- | --- |
+| `init GOAL` | `name`, `state_path`, `reused`; same block/goal is idempotent |
+| `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, full session/window/block IDs, endpoint and Rex version/revision |
+| `spawn NAME TASK --agent claude\|codex\|cursor` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
+| `spawn NAME TASK -- COMMAND ...` | Same receipt; custom launcher must read guide/context itself |
+| `run [--name LABEL] -- COMMAND ...` | `kind: child_exit`, `child_exit_code`, Rex split `creation` receipt; child output stays in the split |
+| `status` | `goal`, `project`, `state_path`, `members`, `runtime`, `last_event_id`, `presentation` diagnostic |
+| `send NAME TEXT` | `event`, `delivery: queued`, `read: false` |
+| `report TEXT [--blocked\|--failed]` | `event`, `presentation` diagnostic, `native_status`; ordinary reports resume blocked work |
+| `wait [NAME] [--after ID] [--for DURATION] [--progress]` | Next addressed `event`, without consuming it; optional NAME filters sender |
+| `wait ... --follow` | Coordinator-only stream of events including progress, ending with a timeout record |
+| `done SUMMARY` | `event`, `outcome: submitted`, `verified: false`, `native_status`; identical repeats return `reused: true` without repeating terminal delivery |
+| `skill show` | Binary `version` and embedded `guide` |
+
+All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments after `--` are never rewritten. Durations accept nonnegative integer `ms`, `s` or `m`, up to 24 hours. Names contain 1–48 ASCII letters, digits, `-` or `_`; `coordinator` is reserved. Stored text is nonempty and at most 65536 UTF-8 bytes.
+
+## JSON distinguishes errors from child exits
+
+With `--json`, each invocation except help/version and `wait --follow` writes exactly one JSON value and a newline. JSON mode writes no OSC, banners, logging, terminal capture or arbitrary child output. Consumers must ignore unknown object fields. Schema-breaking changes require incrementing `schema_version`; consumers should reject unsupported schemas. Development state changes require a format-version change or an explicit migration before a published upgrade.
+
+Success:
+
+```json
+{"schema_version":1,"ok":true,"data":{"event":{"id":7,"from":"server","to":"coordinator","kind":"blocked","text":"Which synthetic dataset?"}}}
+```
+
+Timeout, exit 5:
+
+```json
+{"schema_version":1,"ok":false,"error":{"code":"timeout","message":"Wait ended; workers were not cancelled"},"after":7}
+```
+
+Child exit 5 is a successful CLI operation returning the child's status, **not** a timeout:
+
+```json
+{"schema_version":1,"ok":true,"data":{"kind":"child_exit","child_exit_code":5,"creation":{"block_ids":["block:00000000-0000-0000-0000-000000000001"]}}}
+```
+
+`run` verifies the child's `last_exit` using Rex after receiving the creation receipt. A wait/transport failure without exit evidence becomes `run_uncertain`, not a fabricated child exit. Signals retain Rex's negative `child_exit_code` and produce CLI exit 1 because there is no normal Unix exit code to propagate.
+
+Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.
+
+`wait --follow` flushes one compact JSON value per line with or without `--json`, including its final timeout record. It exits 5 at the total deadline even after emitting events. End of stream does not mean team success. A broken output pipe stops the stream without cancelling workers.
+
+## History and observations are separate
+
+Events contain monotonically increasing `id`, `from`, `to`, `kind`, `text`. Kinds are `init`, `reserved`, `started`, `progress`, `blocked`, `failed`, `message`, `done`. Worker reports and handoffs go to `coordinator`; messages go only to the named recipient. Reading never consumes events. `--after` is exclusive and scoped to the selected recipient/sender/progress filter. Ordinary waits skip `init`, `reserved`, `started` and `progress`; filters may leave ID gaps. Resumption uses the last handled ID, not `last_event_id` from a later snapshot.
+
+`members` is keyed by name. Each member contains `task`, unique `attempt`, optional `block_id`, optional `window_id`, optional `executor_pid`, `server_instance`, `phase`, `latest`, optional `handoff`, `launch`. Phases are `starting`, `working`, `blocked`, `failed`, `done`. `done` and `failed` cannot be resumed with `report`; a different handoff cannot overwrite a final one. There is no aggregate green/success field. A coordinator's handoff cannot erase failed workers.
+
+`runtime` is keyed by name and reports independently sampled `activity` and `outcome`, with process/exit evidence when available. Known activities: `process_observed`, `exited`, `missing_or_moved_main_block`, `executor_changed`, `unavailable`. Outcomes: `unverified`, `submitted`, `incomplete`, `unknown`. Process evidence does not prove a provider is responsive. Missing process evidence is unknown, not a confirmed exit. Exit without handoff is incomplete, including exit 0. A durable handoff remains `submitted` even when its block disappears, moves or changes executors. Reports remain intact even when runtime observations change. `status` derives submission from its fresh durable-state reread after observing Rex, so a concurrent handoff wins over earlier runtime evidence. It is not an atomic Rex-and-disk snapshot.
+
+Launch preflights before reserving a name, saves a unique attempt under the session lock, releases the lock before calling Rex, and commits against the same attempt. The short launcher registers its verified block and process before `exec` replaces it with the interactive program, retaining terminal input and signals without a permanent wrapper. Uncertain delivery preserves the reservation and never automatically retries. A delayed child may still register against that same reservation. Worker reports and handoffs verify that Rex still observes the launched process in the same server instance; unavailable evidence refuses the report rather than guessing. Already-running coordinators are adopted without claiming this launch-time process guarantee.
+
+`spawn` explicitly forwards the caller's PATH, HOME and XDG_STATE_HOME, plus the verified REX_SERVER endpoint. It prepends this binary's directory to PATH so startup instructions can find it. `run` explicitly forwards PATH so commands and their subprocesses resolve the caller's tools. Neither command copies the full caller environment. These values are persisted by Rex; credentials must not be embedded in them. No secret environment variable is added to a terminal's saved configuration by this CLI.
+
+## Rex owns native presentation
+
+`presentation.status` is `limited`. Each runtime observation may include `program_status: {status: "observed", records: [...]}` from Rex's supported `program_status` block method, or `status: "unavailable"` and a diagnostic. These are current observations, not durable team events or verified outcomes. Provider records remain untrusted task data. Missing main blocks do not have native observations.
+
+`report` and `done` save durable state first, then attempt OSC 7501 through `/dev/tty`, never stdout/stderr. The controlling terminal's foreground process group must match the foreground process Rex observes in the registered main block. No controlling terminal, mismatched ownership, missing process evidence or a write failure preserves the durable event and returns `native_status: {status: "unavailable", diagnostic: "..."}`. Successful writes return `status: "sent"` and `record_id`; this does not assert that Rex processed the record or displayed artwork. Native observations in a later `status` provide separate server evidence.
+
+Each assignment owns `rex-agents/<attempt UUID without hyphens>`, separate from the provider's root record. Every replacement repeats `app=rex-agents` and the member's title. The CLI never clears root or unrelated records. Progress maps to native `working`, terminal failure to `error`, and handoff to `done`. `--blocked` remains a durable blocked event but maps to native `working` with a coordinator/dependency waiting message: it is not evidence that a human must act. No percentage, permission/auth request or human-attention record is invented. Human questions stay in the original conversation.
+
+Native messages replace control characters and Unicode line/paragraph separators with spaces and truncate at a UTF-8 boundary to 2048 decoded bytes. Base64 encoding stays within 2732 bytes and the whole sequence within 4096 bytes. The complete original text stays in durable state. Nonblocking writes handle short writes and retry backpressure within a 100ms budget, ordered under the state lock after saving, without Rex requests inside that transaction. SIGTTOU is blocked for the write and the previous thread signal mask is restored, so background job control cannot suspend the writer while it holds the lock. Delivery is best effort, not atomic with durable state or Rex observation.
+
+The CLI retains no terminal access for detached tools and installs no provider hooks or helpers. Passive model wake-up, automated replacement, skill installation, remote orchestration and automatic worktrees are outside this first development build. This version supports one goal per Rex session; final handoffs do not reset state or make names reusable.
