@@ -8,16 +8,16 @@ This source beta targets supervised local testing. The Rust tests use disposable
 | --- | --- | --- |
 | Linux x86-64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for scripted workflow | Private-server integration suite; no graphical client attached |
 | Linux x86-64, offline CLI/state stub | Verified for CLI/storage contracts | Machine output, errors, coordinator guidance, concurrent history, private files, XDG fallback, refusal to reset bad/newer state; not Rex compatibility evidence |
-| macOS 27.2 arm64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for the earlier scripted workflow | Build, formatting, clippy, portable and private-server integration tests before role injection; no graphical client attached |
+| macOS 27.2 arm64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for scripted workflow | Private-server integration suite; no graphical client attached |
 | Rex Mac graphical client | Untested | Native unfocused tabs, input, resize, Ctrl-C, Program Resume and restore need maintainer-supervised checks |
 | Claude Code, Codex, Cursor, OpenCode interactive startup on Linux x86-64 | Limited | [Offline launch checks](#interactive-startup-without-a-live-provider) below. No signed-in sessions, live models or model behavior tested. |
 | Native OSC 7501 reporting through a verified controlling terminal | Limited | Scripted working/error/done records and provider-root coexistence verified against Rex's block method on Linux and macOS; visible artwork and real providers untested |
-| Detached OSC delivery | Unsupported | Durable reports survive with explicit delivery diagnostics; no retained-terminal helper or provider hooks |
+| Detached OSC delivery | Limited | Scripted detached `report` and `done` verified on Linux and macOS with a foreground worker; unrelated callers retain durable events without native delivery |
 | Other Rex versions, remote transport, Windows | Unsupported | No compatibility claim |
 
 The Rex downloads used for local testing were checked against the vendor's published SHA-256. The project does not vendor or redistribute Rex. Rust is edition 2024 and the declared minimum/pinned toolchain is 1.89.0. The portable CI matrix covers 1.89.0 and stable. The real-Rex suite runs separately with the supported binary on PATH.
 
-The beta passed formatting, locked build, clippy with warnings denied, the portable suite and the real-Rex suite on both listed platforms with Rust 1.89.0. The portable checks also passed on Linux with Rust 1.100.1. Role injection and removal of the skill command were retested on Linux with Rust 1.89.0 only. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
+The beta passed formatting, locked build, clippy with warnings denied, the portable suite and the real-Rex suite on both listed platforms with Rust 1.89.0, including role-specific startup and detached reporting. The portable checks also passed on Linux with Rust 1.100.1 before those changes. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
 
 The README demo ran twice on each platform with a temporary config on an isolated server. Each run started a separate team. Both workers and the coordinator submitted handoffs, the coordinator's window stayed active, and the second run left the first team's history intact. A separate four-second command returned its exit status despite exceeding the three-second connection timeout.
 
@@ -52,6 +52,10 @@ A fresh Rust review identified those four defects. After the fixes, the same rev
 
 The Program Status integration test verifies native working/error/done records, complete replacement metadata, provider-root coexistence, retained final records, Unicode truncation/control removal with complete durable text, no OSC in redirected JSON, wrong-terminal rejection and detached-report persistence. Native dependency waits remain working, never an invented request for human attention. It inspects the supported `program_status` block method, not visible Mac artwork.
 
+The detached-child test launches a shell in a new session with all three standard streams redirected. Rex observes progress and the final handoff only in the worker's assignment record. The provider record and coordinator pane stay unchanged. Separate pseudo-terminal checks with a Rex stub on both systems rejected missing foreground evidence, a stale PID after device reuse, a background ancestor, and an ancestor exit or foreground change while waiting for the state lock. Each rejected delivery preserved the report.
+
+A Rust reviewer found that a worker can switch terminals without changing its PID or process group. The Linux regression moves a live worker to another pane's released terminal while Rex's process reply is in flight. The CLI checks the ancestor's terminal before requesting foreground evidence and again before writing. The report stays saved and neither pane receives a native update.
+
 Mac verification exposed short writes and temporary backpressure with a maximum-sized report; the implementation now retries partial writes within a 100ms delivery budget. A fresh Rust reviewer separately reproduced a background-job/TOSTOP suspension holding the state lock. The write now blocks SIGTTOU on the calling thread and restores its previous mask afterward. The regression runs a background reporter with TOSTOP enabled and checks that a subsequent team command completes. A native-observation assertion waits for the expected native message as well as durable state, since those are not one atomic snapshot.
 
 The reviewer rechecked these corrections and reran the targeted Linux native-status regression, finding no remaining substantive issue. The reviewer inspected syscall error paths but did not independently fault-inject every failure; the Mac short-write finding came from the implementation verification run.
@@ -64,7 +68,7 @@ A Linux debug-build sample using the offline Rex contract stub waited for five s
 
 ## Release still needs explicit gates
 
-- Reproduce actual provider tool detachment and distinguish missing terminal access from provider-native record replacement. The current verified-terminal path deliberately refuses detached delivery; a retained-terminal helper would need a separate design and interaction/cleanup verification. Decide separately whether an explicit human-attention signal belongs in the public interface.
+- Verify the fallback with real detached provider tools. Compare `native_status` with the observed `program_status` to distinguish missing terminal access from provider-native record replacement. Decide separately whether an explicit human-attention signal belongs in the public interface.
 - Run the human scenario with at least two real interactive providers, with maintainer permission, on a Mac. Verify keyboard interaction, resize, Ctrl-C, exit codes, Program Resume, restart/restore and visible unfocused indicators.
 - Add permissioned recovery if needed. This build retains uncertain reservations and old names; it does not automatically replace live workers, repair a moved coordinator, or migrate unknown prototype state.
 - Measure and bound large histories before long-running use. Waits poll at 250ms; status performs explicit bounded Rex requests. There is no history compaction, filesystem watcher, or background runtime reconciliation during waits.

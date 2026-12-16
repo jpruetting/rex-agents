@@ -8,6 +8,6 @@ With `args` omitted, `agent`, `cursor-agent`, `claude`, `codex` and `opencode` n
 
 `rex-agents context --json` returns the caller's role guidance and assignment. It replaces `rex-agents skill show` and the companion skill. Remove the old Cursor example's `args` line to use automatic startup. The CLI leaves user configuration and previously installed files alone.
 
-The first Rust source beta coordinates local workers in Rex tabs and keeps command output in visible splits. It verifies caller identity, saves messages and handoffs in private local state, and supports replay by event ID. The binary reports native Program Status when it can verify its controlling terminal.
+The first Rust source beta coordinates local workers in Rex tabs and keeps command output in visible splits. It verifies caller identity, saves messages and handoffs in private local state, and supports replay by event ID. Detached tools on Linux and macOS can report native Program Status through a verified foreground ancestor's terminal.
 
-Run `sh examples/checkout.sh` after building to try the two-worker workflow without a provider account. Detached-terminal delivery, real-provider behavior and Mac graphical verification remain release gates. Cargo publishing is disabled.
+Run `sh examples/checkout.sh` after building to try the two-worker workflow without a provider account. Real-provider behavior and Mac graphical verification remain release gates. Cargo publishing is disabled.

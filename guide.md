@@ -69,9 +69,9 @@ Announce the path in `send`, `report` or `done` only after the write succeeds. A
 
 ## Let Rex present activity
 
-`report` and `done` save durable events, then attempt OSC 7501 through a verified controlling terminal. They own a separate assignment record, never the provider's root status. Rex controls tab indicators and presentation. Inspect `native_status` for delivery and `status`'s runtime `program_status` for observed records; a write is not proof of visible artwork. Native status and process activity never verify an outcome.
+`report` and `done` save durable events, then attempt OSC 7501 through a verified terminal. Detached tools can use a verified foreground ancestor's terminal. If `native_status` says `unavailable`, the event is still saved. Check `status`'s runtime `program_status` for the records Rex observed. The assignment has its own record, separate from the provider's root status. Rex controls tab indicators. Native status and process activity never verify an outcome.
 
-`--blocked` describes a coordinator/dependency wait, so its native state remains `working` with a waiting message. It does not claim that a human must act. Ask human questions in the original conversation. Detached tools without the owning terminal still save reports and return a delivery diagnostic; no helper, hook or passive wake-up is installed.
+`--blocked` describes a coordinator/dependency wait, so its native state remains `working` with a waiting message. It does not claim that a human must act. Ask human questions in the original conversation. No helper, hook or passive wake-up is installed.
 
 ## Recovery and limits
 

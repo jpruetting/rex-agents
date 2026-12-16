@@ -131,6 +131,12 @@ impl Rex {
         self.call(&self.block, &["status"])["data"].clone()
     }
 
+    fn report_file(&self, name: &str) -> Option<Value> {
+        let bytes = fs::read(self.dir.path().join(name)).ok()?;
+        assert!(!bytes.contains(&0x1b), "No OSC in redirected JSON");
+        serde_json::from_slice(&bytes).ok()
+    }
+
     fn until(&self, condition: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -1102,6 +1108,181 @@ fn worker_uses_caller_home_state_fallback() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn detached_child_updates_only_its_foreground_workers_assignment() {
+    let rex = Rex::new();
+    // Keep the worker in the foreground while a new session runs the tool
+    // shell with all three streams redirected. macOS has no setsid command.
+    let worker = r#"
+printf '\033]7501;state=idle:app=provider:msg=UHJvdmlkZXIgcHJvbXB0\033\\'
+/usr/bin/perl -MPOSIX=setsid -e 'defined(setsid()) or die $!; exec @ARGV or die $!' \
+    /bin/sh -ec "$1" tool "$2" "$3" </dev/null >tool.out 2>tool.err
+touch finished
+"#;
+    let tool = r#"
+REX_BLOCK="$2" "$1" report 'Wrong pane' --json >wrong.json
+"$1" report 'Detached progress' --json >progress.json
+"$1" wait coordinator --for 15s --json >reply.json
+"$1" done 'Detached handoff' --json >done.json
+"#;
+    decode(
+        rex.spawn(
+            "worker",
+            &["/bin/sh", "-ec", worker, "fixture", tool, CLI, &rex.block],
+        )
+        .output()
+        .unwrap(),
+        0,
+    );
+    let progress = rex.until(|s| {
+        rex.report_file("progress.json").is_some_and(|r| {
+            r["data"]["native_status"]["status"] == "unavailable"
+                || s["runtime"]["worker"]["program_status"]["records"][1]["msg"]
+                    == "Detached progress"
+        })
+    });
+    assert_eq!(progress["members"]["worker"]["latest"], "Detached progress");
+    assert_eq!(progress["members"]["coordinator"]["latest"], "Wrong pane");
+    assert_eq!(
+        rex.report_file("wrong.json").unwrap()["data"]["native_status"]["status"],
+        "unavailable"
+    );
+    let sent = rex.report_file("progress.json").unwrap();
+    assert_eq!(sent["data"]["native_status"]["status"], "sent", "{sent}");
+    let records = &progress["runtime"]["worker"]["program_status"]["records"];
+    assert_eq!(records[0]["app"], "provider");
+    assert_eq!(records[0]["msg"], "Provider prompt");
+    assert_eq!(records[1]["id"], sent["data"]["native_status"]["record_id"]);
+    assert_eq!(records[1]["state"], "working");
+
+    rex.call(&rex.block, &["send", "worker", "Submit the handoff"]);
+    let done = rex.until(|s| {
+        rex.dir.path().join("finished").exists() && s["runtime"]["worker"]["activity"] == "exited"
+    });
+    assert_eq!(
+        rex.report_file("done.json").unwrap()["data"]["native_status"]["status"],
+        "sent"
+    );
+    assert_eq!(done["members"]["worker"]["handoff"], "Detached handoff");
+    let final_records = &done["runtime"]["worker"]["program_status"]["records"];
+    assert_eq!(final_records.as_array().unwrap().len(), 2);
+    assert_eq!(final_records[0], records[0]);
+    assert_eq!(final_records[1]["id"], records[1]["id"]);
+    assert_eq!(final_records[1]["state"], "done");
+    assert_eq!(final_records[1]["msg"], "Detached handoff");
+    assert_eq!(
+        done["runtime"]["coordinator"]["program_status"]["records"],
+        serde_json::json!([])
+    );
+    for file in ["tool.out", "tool.err"] {
+        assert!(fs::read(rex.dir.path().join(file)).unwrap().is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires local Rex 1.0.1; moves only disposable workers between private PTYs"]
+fn detached_report_rejects_a_stale_foreground_pid_after_a_terminal_switch() {
+    for during in ["executor check", "foreground check"] {
+        check_terminal_switch(during);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_terminal_switch(during: &str) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let rex = Rex::new();
+    let dir = rex.dir.path();
+    // Hold a real process reply until the same PID and group have
+    // acquired the other pane's released terminal. Both workers stay alive.
+    if during == "foreground check" {
+        fs::write(dir.join("skip-first"), "").unwrap();
+    }
+    symlink(rex_executable(), dir.join("real-rex")).unwrap();
+    fs::write(
+        dir.join("rex"),
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+  *" process "*)
+    if [ -f skip-first ]; then
+      rm skip-first
+    elif [ ! -f observed ]; then
+      reply=$(./real-rex "$@")
+      touch observed
+      while [ ! -f switched ] && [ -f observed ]; do sleep 0.02; done
+      printf '%s\n' "$reply"
+      exit
+    fi ;;
+esac
+exec ./real-rex "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("rex"), fs::Permissions::from_mode(0o700)).unwrap();
+    let release = r#"
+        alarm 30;
+        $SIG{HUP} = 'IGNORE';
+        my $tty = POSIX::ttyname(0);
+        ioctl(STDIN, $ARGV[0], 0) or die $!;
+        open my $file, '>', 'released' or die $!;
+        print $file $tty;
+        close $file;
+        select undef, undef, undef, 0.05 while -f 'released';
+    "#;
+    let switch = r#"
+        alarm 30;
+        $SIG{HUP} = 'IGNORE';
+        defined(my $child = fork) or die $!;
+        if (!$child) {
+            defined(POSIX::setsid()) or die $!;
+            $ENV{PATH} = "./:$ENV{PATH}";
+            open STDOUT, '>', 'result.json' or die $!;
+            exec $ARGV[2], 'report', 'Switched', '--json' or die $!;
+        }
+        select undef, undef, undef, 0.02 until -f 'observed' && -s 'released';
+        ioctl(STDIN, $ARGV[0], 0) or die $!;
+        open my $file, '<', 'released' or die $!;
+        my $tty = <$file>;
+        open my $other, '+<', $tty or die $!;
+        ioctl($other, $ARGV[1], 0) or die $!;
+        open my $marker, '>', 'switched' or die $!;
+        waitpid($child, 0);
+        select undef, undef, undef, 0.05 while -f 'switched';
+    "#;
+    for (name, script) in [("other", release), ("moving", switch)] {
+        let args = [
+            "/usr/bin/perl",
+            "-MPOSIX",
+            "-e",
+            script,
+            &libc::TIOCNOTTY.to_string(),
+            &libc::TIOCSCTTY.to_string(),
+            CLI,
+        ];
+        decode(rex.spawn(name, &args).output().unwrap(), 0);
+    }
+    let status = rex.until(|s| {
+        s["members"]["moving"]["latest"] == "Switched" && rex.report_file("result.json").is_some()
+    });
+    assert!(dir.join("switched").exists(), "No switch during {during}");
+    for name in ["moving", "other"] {
+        assert_eq!(status["runtime"][name]["activity"], "process_observed");
+        assert_eq!(
+            status["runtime"][name]["program_status"]["records"],
+            serde_json::json!([]),
+            "Unexpected delivery to {name} during {during}"
+        );
+    }
+    assert_eq!(
+        rex.report_file("result.json").unwrap()["data"]["native_status"]["status"],
+        "unavailable",
+        "Switch during {during}"
+    );
+}
+
 #[test]
 #[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
 fn native_status_preserves_provider_records_and_detached_reports() {
@@ -1139,21 +1320,15 @@ printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
         .unwrap(),
         0,
     );
-    let read = |name: &str| -> Option<Value> {
-        fs::read(rex.dir.path().join(name)).ok().and_then(|bytes| {
-            assert!(!bytes.contains(&0x1b), "No OSC in redirected JSON");
-            serde_json::from_slice(&bytes).ok()
-        })
-    };
     let observed = rex.until(|s| {
-        read("working.json").is_some_and(|report| {
+        rex.report_file("working.json").is_some_and(|report| {
             report["data"]["native_status"]["status"] == "unavailable"
                 || s["runtime"]["native"]["program_status"]["records"]
                     .as_array()
                     .is_some_and(|records| records.len() == 2)
-        }) && read("wrong-tty.json").is_some()
+        }) && rex.report_file("wrong-tty.json").is_some()
     });
-    let working = read("working.json").unwrap();
+    let working = rex.report_file("working.json").unwrap();
     assert_eq!(
         working["data"]["native_status"]["status"], "sent",
         "{working}"
@@ -1174,11 +1349,7 @@ printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
     assert!(native_message.len() <= 2048 && native_message.len() > 2040);
     assert!(!native_message.chars().any(char::is_control));
     assert_eq!(observed["members"]["native"]["latest"], message);
-    assert_eq!(
-        read("working.json").unwrap()["data"]["native_status"]["status"],
-        "sent"
-    );
-    let wrong_tty = read("wrong-tty.json").unwrap();
+    let wrong_tty = rex.report_file("wrong-tty.json").unwrap();
     assert_eq!(wrong_tty["data"]["native_status"]["status"], "unavailable");
     assert!(
         wrong_tty["data"]["native_status"]["diagnostic"]
@@ -1197,7 +1368,7 @@ printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
         s["members"]["native"]["phase"] == "blocked"
             && s["runtime"]["native"]["program_status"]["records"][1]["msg"]
                 == "Waiting for coordinator/dependency: Needs dataset"
-            && read("blocked.json").is_some()
+            && rex.report_file("blocked.json").is_some()
     });
     let own = &blocked["runtime"]["native"]["program_status"]["records"][1];
     assert_eq!(own["id"], id);
@@ -1240,8 +1411,9 @@ printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
     );
 
     fs::write(rex.dir.path().join("allow-done"), "").unwrap();
-    let done = rex
-        .until(|s| s["runtime"]["native"]["activity"] == "exited" && read("done.json").is_some());
+    let done = rex.until(|s| {
+        s["runtime"]["native"]["activity"] == "exited" && rex.report_file("done.json").is_some()
+    });
     let records = done["runtime"]["native"]["program_status"]["records"]
         .as_array()
         .unwrap();
@@ -1251,10 +1423,13 @@ printf '\033]7501;state=working:app=provider:msg=UHJvdmlkZXIgcmVzdW1lZA==\033\\'
     assert_eq!(own["title"], "native");
     assert_eq!(done["runtime"]["native"]["outcome"], "submitted");
     assert_eq!(
-        read("resumed.json").unwrap()["data"]["native_status"]["status"],
+        rex.report_file("resumed.json").unwrap()["data"]["native_status"]["status"],
         "sent"
     );
-    assert_eq!(read("done.json").unwrap()["data"]["verified"], false);
+    assert_eq!(
+        rex.report_file("done.json").unwrap()["data"]["verified"],
+        false
+    );
 
     decode(
         rex.spawn(
@@ -1308,7 +1483,7 @@ stty -tostop
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     let background = loop {
-        if let Some(report) = read("background.json") {
+        if let Some(report) = rex.report_file("background.json") {
             break report;
         }
         assert!(

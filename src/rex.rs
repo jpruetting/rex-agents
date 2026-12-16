@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod detached;
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Identity {
     pub session_id: String,
@@ -204,25 +207,48 @@ pub fn executable(program: &str) -> Result<PathBuf> {
     std::path::absolute(path).map_err(Into::into)
 }
 
-// Do Rex requests before taking the state lock. A redirected stdout is not a
-// terminal target, and an inherited controlling terminal may belong elsewhere.
-pub fn status_terminal(id: &Identity) -> std::result::Result<File, String> {
-    let tty = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .map_err(|e| format!("No controlling terminal: {e}; durable report retained"))?;
+pub enum StatusTerminal {
+    Controlling(File),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Detached(detached::Terminal),
+}
+
+fn foreground_pid(id: &Identity) -> std::result::Result<i32, String> {
     let process = json(&["block", "call", "-b", &id.block_id, "process"]).map_err(|e| {
         format!(
             "Cannot verify the owning terminal: {}; durable report retained",
             e.message
         )
     })?;
-    let pid = process["foreground"]["pid"]
+    process["foreground"]["pid"]
         .as_i64()
         .and_then(|pid| i32::try_from(pid).ok())
         .filter(|pid| *pid > 0)
-        .ok_or("No foreground process evidence; durable report retained")?;
+        .ok_or_else(|| "No foreground process evidence; durable report retained".into())
+}
+
+// Resolve before taking the state lock. Only a missing controlling terminal
+// permits discovery, never a permission error or a failed ownership check.
+pub fn status_terminal(id: &Identity) -> std::result::Result<StatusTerminal, String> {
+    let tty = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open("/dev/tty")
+    {
+        Ok(tty) => tty,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+            return detached::open(id).map(StatusTerminal::Detached).ok_or_else(|| {
+                "No controlling terminal or verified foreground ancestor; durable report retained".into()
+            });
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot open controlling terminal: {e}; durable report retained"
+            ));
+        }
+    };
+    let pid = foreground_pid(id)?;
     // SAFETY: both calls only query process/terminal IDs; tty owns a live FD.
     let (terminal_group, process_group) =
         unsafe { (libc::tcgetpgrp(tty.as_raw_fd()), libc::getpgid(pid)) };
@@ -232,20 +258,26 @@ pub fn status_terminal(id: &Identity) -> std::result::Result<File, String> {
                 .into(),
         );
     }
-    Ok(tty)
+    Ok(StatusTerminal::Controlling(tty))
 }
 
 // Called after the durable save, under its lock. Bounded writes keep
 // concurrent CLI reports ordered without holding the lock across Rex requests.
 pub fn report_status(
-    terminal: &mut std::result::Result<File, String>,
+    terminal: &mut std::result::Result<StatusTerminal, String>,
     attempt: &str,
     name: &str,
     state: &str,
     text: &str,
 ) -> Value {
     let result = (|| {
-        let tty = terminal.as_mut().map_err(|e| e.clone())?;
+        let tty = match terminal.as_mut().map_err(|e| e.clone())? {
+            StatusTerminal::Controlling(tty) => tty,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            StatusTerminal::Detached(terminal) => terminal
+                .recheck()
+                .ok_or("Foreground ancestry changed before delivery; durable report retained")?,
+        };
         let attempt = uuid::Uuid::parse_str(attempt)
             .map_err(|_| "Invalid assignment ID; durable report retained".to_string())?;
         // Records replace completely. Own a separate ID, never the provider's

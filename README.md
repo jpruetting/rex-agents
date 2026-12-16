@@ -2,7 +2,7 @@
 
 **Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI that starts your preferred local coding agent in a new Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
 
-This **0.1.0 source beta** is for supervised local testing on Linux x86-64 and macOS arm64. Start with the scripted demo. Real providers and visible Mac tab indicators still need testing. Detached tools save their reports but cannot update native Program Status. There is no hosted service, telemetry or background daemon.
+This **0.1.0 source beta** is for supervised local testing on Linux x86-64 and macOS arm64. Start with the scripted demo. Real providers and visible Mac tab indicators still need testing. There is no hosted service, telemetry or background daemon.
 
 ## Try the two-worker demo without an account
 
@@ -63,7 +63,7 @@ cargo test --locked
 cargo test --locked --test rex -- --ignored
 ```
 
-The last command requires Rex on PATH. It starts disposable servers on private sockets with separate state/configuration, verifies their PIDs and versions, disables restoration, and shuts them down. It never targets your server. The fixture launches two scripted executors, runs synthetic measurements in splits, routes questions and answers, and checks both handoffs. No subscriptions, network access, customer code, paid agents or personal credentials are needed after dependencies and Rex are installed. Scripted executors are not proof of provider support.
+The last command requires Rex on PATH and uses `/usr/bin/perl` to detach a test shell. It starts disposable servers on private sockets with separate state/configuration, verifies their PIDs and versions, disables restoration, and shuts them down. It never targets your server. The fixture launches two scripted executors, runs synthetic measurements in splits, routes questions and answers, and checks both handoffs. No subscriptions, network access, customer code, paid agents or personal credentials are needed after dependencies and Rex are installed. Scripted executors are not proof of provider support.
 
 See [INTERFACE.md](INTERFACE.md) for JSON and lifecycle contracts and [VERIFICATION.md](VERIFICATION.md) for measured compatibility and remaining release gates.
 
@@ -72,7 +72,7 @@ See [INTERFACE.md](INTERFACE.md) for JSON and lifecycle contracts and [VERIFICAT
 - Identity comes from full `REX_BLOCK` and Rex's verified session/window membership, never current focus. Run inside the original main block, not an evidence split. A missing, moved or unrelated block cannot silently take over a team.
 - A name is reserved once. A timeout or lost creation response may mean a tab already exists. Check `status` and the named Rex window before any retry. The CLI never sends keystrokes or messages into a foreground program.
 - Process activity, durable reports and outcomes are separate. An exit 0 without `done` is incomplete; a handoff is submitted, not independently verified. A restored shell is not a recovered worker. There is no automatic replacement or tab cleanup.
-- `report` and `done` save events before attempting OSC 7501 Program Status on the caller's verified controlling terminal. `native_status` reports delivery; `status` includes Rex's observed native records, separately from durable outcomes. Provider root records are left alone. Detached tools keep the durable report and get a diagnostic, never an escape sequence in JSON. No terminal helper is installed; no `init.lua` changes are needed.
+- `report` and `done` save events before attempting OSC 7501 Program Status. A tool without a controlling terminal can use its nearest attached ancestor's terminal if that ancestor belongs to the registered pane's foreground group. If verification fails, the event stays saved and `native_status` says `unavailable`. Check `status` for the records Rex observed. The CLI leaves provider records alone and installs no hooks or terminal helpers.
 - A blocked worker waits on its coordinator or a dependency, so its native record stays `working` with a waiting message. It does not claim that a person must act. Human questions belong in the original conversation. Native `done` means a handoff is ready, never that it has been independently verified. Actual Mac tab artwork and real-provider record coexistence still need supervised checks.
 - Only Rex 1.0.1 / API revision 31 over local Unix transport is accepted. Remote servers and other protocol versions are refused. Scripted suites run on Linux x86-64 and macOS arm64; the Mac graphical client and real providers still need maintainer-supervised testing.
 - Waits poll local state every 250ms. They neither cancel work nor wake a model whose turn ended. History grows without compaction in this development version. Keep the coordinator active with one-shot waits and save its last handled cursor.

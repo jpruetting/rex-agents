@@ -99,7 +99,7 @@ enum Action {
     Send { name: String, text: String },
     /// Report progress, a question, or terminal failure to the coordinator.
     #[command(
-        after_help = "Reports are saved before best-effort OSC 7501 delivery to a verified controlling terminal. Detached tools retain the report and return a delivery diagnostic. A blocked report stays a native working/dependency wait, not a request for human attention; ask the person in the original chat.\n\nExamples:\n  rex-agents report 'Measuring receipt delivery'\n  rex-agents report 'Which dataset should I use?' --blocked"
+        after_help = "Reports are saved before best-effort OSC 7501 delivery. Detached tools can use a verified foreground ancestor's terminal on Linux and macOS. Check native_status for delivery. A blocked report stays a native working/dependency wait, not a request for human attention; ask the person in the original chat.\n\nExamples:\n  rex-agents report 'Measuring receipt delivery'\n  rex-agents report 'Which dataset should I use?' --blocked"
     )]
     Report {
         text: String,
@@ -779,7 +779,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             }
             Ok(ok(
                 json!({"goal":state.goal,"project":state.project,"state_path":store.path,"members":state.members,"runtime":runtime,"last_event_id":state.last_event_id,
-                "presentation":{"status":"limited","diagnostic":"OSC delivery requires a verified controlling terminal. Native records are observations, not outcomes; detached tools retain durable reports without native delivery"}}),
+                "presentation":{"status":"limited","diagnostic":"OSC delivery requires a verified terminal belonging to the caller or a foreground ancestor. Native records are observations, not outcomes"}}),
             ))
         }
         Action::Send {
