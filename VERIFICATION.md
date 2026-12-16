@@ -36,7 +36,9 @@ In a separate check, a delayed stand-in switched from a simulated approval scree
 
 ## The scripted scenario covers coordination, not model judgment
 
-Run `cargo test --locked --test rex -- --ignored` with Rex 1.0.1 on PATH. The synthetic checkout test launches client and server workers concurrently, checks their initial context, exercises visible command splits, waits for distinct blockers, routes answers, and checks both handoffs while preserving the original active window and focused block. It checks server state rather than claiming a Mac screenshot or real-agent conversation.
+Run `cargo test --locked --test rex -- --ignored` with Rex 1.0.1 on PATH. The synthetic checkout test launches client and server workers concurrently, checks their initial context, routes answers and checks both handoffs. Each conversation keeps its whole tab and the coordinator keeps focus.
+
+On Linux, the launcher tests verified that both roles receive the instruction to open splits only on request. A separate test races two `run` calls in a background worker tab. Rex retained one full-width output pane below the worker at 25% height. The concurrent and subsequent requests returned `conflict` without executing another command or changing focus. These checks cover the Rex server and scripted agents. The earlier Mac and offline provider checks predate this layout change.
 
 On Linux, `rex session inspect` confirmed the short goal-based session name and `Coordinator` window, including repeated names and multiline Unicode goals. `context` retained each full goal. The launcher tests verified that only coordinators received the opening question and instruction to wait. The earlier macOS and offline provider checks predate this change. A signed-in test still needs to confirm that an imperative goal triggers a question without tool calls and that a worker starts its assignment without that pause.
 

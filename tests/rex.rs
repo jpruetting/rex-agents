@@ -237,6 +237,13 @@ fn synthetic_checkout_question_reply_progress_and_handoff() {
         before["windows"][0]["focused_block_id"],
         after["windows"][0]["focused_block_id"]
     );
+    for window in after["windows"].as_array().unwrap() {
+        assert_eq!(window["layers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            window["layers"][0]["layout"]["block_id"], window["focused_block_id"],
+            "routine work should leave each tab unsplit"
+        );
+    }
     let event = rex.call(&rex.block, &["wait", "server", "--for", "0s"]);
     assert_eq!(event["data"]["event"]["kind"], "blocked");
     let event_id = event["data"]["event"]["id"].as_u64().unwrap().to_string();
@@ -395,6 +402,7 @@ fn check_prompt(program: &str, argv: &str, guidance: &str, user: &str) {
     let args: Vec<_> = argv.split_terminator('\0').collect();
     assert!(!guidance.contains("$(false)"));
     assert!(!guidance.contains("rex-agents skill"));
+    assert!(guidance.contains("only if the user asks for a split"));
     let combined = format!("{guidance}\n{user}");
     match program {
         "claude" => assert_eq!(args, [program, "--append-system-prompt", guidance, user]),
@@ -1084,6 +1092,57 @@ fn workers_share_artifacts_across_directories_but_not_sessions() {
     assert!(moved.status.success(), "{moved:?}");
     let refused = decode(rex.command(&rex.block, &lookup).output().unwrap(), 1);
     assert_eq!(refused["error"]["code"], "identity");
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; creates only a disposable private server"]
+fn requested_output_keeps_the_conversation_full_width_and_never_stacks() {
+    let rex = Rex::new();
+    decode(
+        rex.spawn("worker", &["/bin/sleep", "60"]).output().unwrap(),
+        0,
+    );
+    let status = rex.until(|s| s["members"]["worker"]["block_id"].is_string());
+    let worker = &status["members"]["worker"];
+    let block = worker["block_id"].as_str().unwrap();
+    let window = worker["window_id"].as_str().unwrap();
+    let inspect = || rex.rex(&["window", "inspect", window, "--json"]);
+    let run = || {
+        let mut cmd = rex.command(block, &["run", "--name", "Tests"]);
+        cmd.args(["--", "/bin/sh", "-c", "echo run >> runs; echo result"]);
+        cmd
+    };
+    let first = run().stdout(Stdio::piped()).spawn().unwrap();
+    let second = run().output().unwrap();
+    let mut results = [first.wait_with_output().unwrap(), second];
+    results.sort_by_key(|out| !out.status.success());
+    let [success, conflict] = results;
+    let output = decode(success, 0)["data"]["creation"]["block_ids"][0].clone();
+    assert_eq!(decode(conflict, 1)["error"]["code"], "conflict");
+
+    let tab = inspect();
+    let split = &tab["layers"][0]["layout"]["split"];
+    assert_eq!(split["before"]["block_id"], block);
+    assert_eq!(split["before"]["rect"], serde_json::json!([0, 0, 1, 0.75]));
+    assert_eq!(split["after"]["block_id"], output);
+    assert_eq!(
+        split["after"]["rect"],
+        serde_json::json!([0, 0.75, 1, 0.25])
+    );
+    assert_eq!(tab["focused_block_id"], block);
+    let session = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(
+        session["active_window_id"],
+        status["members"]["coordinator"]["window_id"]
+    );
+
+    let refused = decode(run().output().unwrap(), 1);
+    assert_eq!(refused["error"]["code"], "conflict");
+    assert_eq!(
+        fs::read_to_string(rex.dir.path().join("runs")).unwrap(),
+        "run\n"
+    );
+    assert_eq!(inspect()["layers"], tab["layers"]);
 }
 
 #[test]

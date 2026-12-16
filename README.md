@@ -1,6 +1,6 @@
 # rex-agents
 
-**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI that starts your preferred local coding agent in a new Rex session. It launches workers in background tabs, keeps command output in visible splits, and stores addressed messages and handoffs locally.
+**Agents use the CLI. People use Rex.** `rex-agents` is an independent Rust CLI that starts your preferred local coding agent in a new Rex session. It launches workers in background tabs and stores addressed messages and handoffs locally.
 
 This **0.1.0 source beta** is for supervised local testing on Linux x86-64 and macOS arm64. Start with the scripted demo. Real providers and visible Mac tab indicators still need testing. There is no hosted service, telemetry or background daemon.
 
@@ -13,7 +13,7 @@ cargo build --locked
 sh examples/checkout.sh
 ```
 
-Open the session printed by the demo. Look for `client` and `server` tabs, each with a measurement split. The scripted workers ask which dataset to use, receive separate answers and submit their results. Inspect the splits for synthetic evidence. These are sample messages, not real timing measurements.
+Open the session printed by the demo. The `Coordinator` tab shows both workers' questions, answers and results. Open `client` or `server` to see the sample trace in the same pane. All timings are synthetic.
 
 Each run uses a temporary config to start a scripted coordinator in a new session. It leaves its tabs and local history in place. To test on disposable servers, use the [isolated suite](#run-the-isolated-suite) instead.
 
@@ -46,6 +46,8 @@ Open **Find why checkout is slow** in Rex and select **Coordinator**. The sessio
 
 **Start with a conversation.** The opening prompt tells the coordinator to acknowledge the goal, ask how you want to approach it and wait for your reply. Discuss the plan or say, for example, “Have one worker measure the client and another measure the server. Keep me posted and come back with evidence.” Built-in workers get their assignments immediately.
 
+**Ask for a split when you want to watch a command.** Both roles get instructions to use their normal tools for routine checks. To see live output, say “Show the test run in a split.” In an unsplit tab, the output opens below the conversation, takes the bottom quarter and stays there after the command exits. The CLI won't stack another pane or close existing ones.
+
 For automatic startup, use `agent` (Cursor), `cursor-agent`, `claude`, `codex` or `opencode` on PATH and omit `args`. The pause is an instruction to the agent, not a permission check. The opening turn can use credits. Set `args = []` to open the agent without a prompt. [See the launch formats and limits](INTERFACE.md#role-briefs-at-launch).
 
 **If you copied the old Cursor `args` example, remove that line.** It asks for a command that no longer exists. Explicit arguments, absolute paths, other executable names and custom worker commands keep their literal arguments.
@@ -65,7 +67,7 @@ cargo test --locked
 cargo test --locked --test rex -- --ignored
 ```
 
-The last command requires Rex on PATH and uses `/usr/bin/perl` to detach a test shell. It starts disposable servers on private sockets with separate state/configuration, verifies their PIDs and versions, disables restoration, and shuts them down. It never targets your server. The fixture launches two scripted executors, runs synthetic measurements in splits, routes questions and answers, and checks both handoffs. No subscriptions, network access, customer code, paid agents or personal credentials are needed after dependencies and Rex are installed. Scripted executors are not proof of provider support.
+The last command requires Rex on PATH and uses `/usr/bin/perl` to detach a test shell. It starts disposable servers on private sockets with separate state/configuration, verifies their PIDs and versions, disables restoration, and shuts them down. It never targets your server. The suite checks the two-worker demo, including both handoffs, and tests requested splits separately. No subscriptions, network access, customer code, paid agents or personal credentials are needed after dependencies and Rex are installed. Scripted executors are not proof of provider support.
 
 See [INTERFACE.md](INTERFACE.md) for JSON and lifecycle contracts and [VERIFICATION.md](VERIFICATION.md) for measured compatibility and remaining release gates.
 

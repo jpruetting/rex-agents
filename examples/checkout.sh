@@ -36,4 +36,4 @@ for name in client server; do
     result=$("$cli" wait "$name" --after "$cursor" --for 15s)
     printf '%s\n' "$result" | jq -er '.data.event | select(.kind == "done") | "\(.from) submitted: \(.text)"'
 done
-"$cli" done 'Received both synthetic handoffs; changed files: none; evidence: client and server measurement splits. No real timing data.' >/dev/null
+"$cli" done 'Received both synthetic handoffs; changed files: none; evidence: sample traces in the client and server tabs. No real timing data.' >/dev/null

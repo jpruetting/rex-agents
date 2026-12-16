@@ -82,6 +82,8 @@ Child exit 5 is a successful CLI operation returning the child's status, **not**
 {"schema_version":1,"ok":true,"data":{"kind":"child_exit","child_exit_code":5,"creation":{"block_ids":["block:00000000-0000-0000-0000-000000000001"]}}}
 ```
 
+Both role briefs reserve `run` for a user-requested split. Invoking `run` directly requests one. It checks that the main block is alone in its window and opens an unfocused, full-width split below it using 25% of the height. Output stays after exit. An existing pane or concurrent `run` in the same window returns `conflict` before launching the command. A per-window lock covers the check and run without holding the team state lock. It cannot serialize layout changes made directly in Rex.
+
 `run` verifies the child's `last_exit` using Rex after receiving the creation receipt. A wait/transport failure without exit evidence becomes `run_uncertain`, not a fabricated child exit. Signals retain Rex's negative `child_exit_code` and produce CLI exit 1 because there is no normal Unix exit code to propagate.
 
 Other CLI errors use `{"schema_version":1,"ok":false,"error":{"code":"...","message":"..."}}`. Parse/usage errors exit 2; other CLI errors exit 1. Stable error codes in this version: `usage`, `identity`, `authority`, `compatibility`, `config`, `launcher`, `conflict`, `executor_changed`, `rex`, `rex_protocol`, `state`, `state_version`, `launch_uncertain`, `run_uncertain`, `io`, `output`, `timeout`. Error messages are diagnostic text, not a parsing interface. Stdout write failures can prevent a complete JSON record, as with any pipe.

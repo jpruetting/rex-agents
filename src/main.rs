@@ -77,9 +77,9 @@ enum Action {
         #[arg(last = true, num_args = 1..)]
         command: Vec<String>,
     },
-    /// Run a command in a visible unfocused split; retain output and child status.
+    /// Show command output below the conversation when the user requests a split.
     #[command(
-        after_help = "Waits for a finite command in the team's recorded project directory. Output stays in Rex; the CLI returns the child's exit status. JSON kind=child_exit distinguishes a child exit 5 from a wait timeout.\nPass separate arguments after --. Shell syntax requires an explicit sh -c.\n\nExample:\n  rex-agents run --name tests --json -- cargo test"
+        after_help = "Use your normal tools for routine checks. This command needs an unsplit tab. It opens the bottom quarter without taking focus and leaves the output there.\n\nWaits for a finite command in the team's recorded project directory and returns the child's exit status. JSON kind=child_exit distinguishes a child exit 5 from a wait timeout.\nPass separate arguments after --. Shell syntax requires an explicit sh -c.\n\nExample:\n  rex-agents run --name tests --json -- cargo test"
     )]
     Run {
         /// Label for the evidence split, not a new worker name.
@@ -579,15 +579,36 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             text(&name)?;
             command[0] = rex::executable(&command[0])?.to_string_lossy().into_owned();
             let (store, state, _) = load(&id, OpenMode::Read)?;
-            let project = state.project.clone();
+            let _split_lock = store.lock_split(&id.window_id)?;
             drop(store);
+            // Recheck after taking the tab lock: a concurrent run may have left output.
+            let tab = rex::json(&[
+                "window",
+                "inspect",
+                &id.window_id,
+                "-s",
+                &id.session_id,
+                "--json",
+            ])?;
+            if !tab["layers"].as_array().is_some_and(|layers| {
+                layers.len() == 1 && layers[0]["layout"]["block_id"] == id.block_id
+            }) {
+                return Err(Error::new(
+                    "conflict",
+                    "The agent needs an unsplit tab. This command did not start. Leave existing panes alone and use your normal tools for routine checks.",
+                ));
+            }
             let out = rex::command()
                 .args([
                     "split",
                     "-s",
                     &id.session_id,
+                    "-w",
+                    &id.window_id,
                     "-b",
                     &id.block_id,
+                    "--split=below",
+                    "--ratio=25",
                     "--label",
                     &name,
                     "--focus=false",
@@ -597,7 +618,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                     "--wait",
                     "--cwd",
                 ])
-                .arg(project)
+                .arg(state.project)
                 .args(["--env", "PATH"])
                 .arg("--")
                 .args(command)

@@ -189,6 +189,27 @@ impl Store {
         Ok(Self { path, _lock: lock })
     }
 
+    // Serialize split requests for this tab without blocking reports or other tabs.
+    pub fn lock_split(&self, window: &str) -> Result<File> {
+        let path = self.path.with_file_name(format!("{window}.lock"));
+        check_file(&path, true)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => Err(Error::new(
+                "conflict",
+                "Another run is active in this tab. This command did not start. Use your normal tools for routine checks.",
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     pub fn initialize(&self, state: &State) -> Result<()> {
         let dir = self.path.with_file_name("artifacts");
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
