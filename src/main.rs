@@ -148,12 +148,12 @@ enum Action {
 
 #[derive(Subcommand)]
 enum Session {
-    /// Initialize a new session in the current directory and start the interactive agent.
+    /// Name a new Rex session from the goal and open its Coordinator tab.
     #[command(
-        after_help = "On macOS and Linux, configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n\nOmit args for agent, cursor-agent, claude, codex or opencode to start with a coordinator brief and the goal. This can start work immediately.\nExplicit args (including []) are literal and disable automatic prompts. Other names and absolute paths are custom. Ask the agent to read rex-agents context --json.\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Setup creates the team and shared artifact directory before the agent starts."
+        after_help = "On macOS and Linux, configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n\nOmit args for agent, cursor-agent, claude, codex or opencode to give the coordinator the goal as background. The opening prompt asks how you want to proceed and tells the agent to wait for your reply. This can use credits.\nExplicit args (including []) are literal and disable automatic prompts. Other names and absolute paths are custom. Ask the agent to read rex-agents context --json.\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Setup creates the team and shared artifact directory in a new session without changing focus."
     )]
     New {
-        /// Team objective and constraints; stored locally in plaintext.
+        /// Stored locally in full. Rex shows up to six words in the session name.
         goal: String,
     },
 }
@@ -407,11 +407,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             let mut child = Command::new(&command[0]);
             child.args(&command[1..]);
             if let Some(program) = prompt_for {
-                child.args(startup::arguments(
-                    &program,
-                    startup::WORKER,
-                    &state.members[&name].task,
-                ));
+                child.args(startup::worker_args(&program, &state.members[&name].task));
             }
             let err = child.exec();
             let (store, mut state, _) = load(&id, OpenMode::Update)?;
@@ -499,6 +495,11 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             );
             store.save(&state)?;
             drop(store);
+            let label = if name == session::COORDINATOR_TAB {
+                "Coordinator (worker)"
+            } else {
+                &name
+            };
             // No lock spans a Rex operation. The child claims this attempt before exec,
             // so even an instant provider's first context sees its registration.
             launch
@@ -507,7 +508,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                     "new",
                     "-s",
                     &id.session_id,
-                    &name,
+                    label,
                     "--focus=false",
                     "--keep-open",
                     "--shell=none",

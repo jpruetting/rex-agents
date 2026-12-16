@@ -36,19 +36,21 @@ On macOS and Linux, create **`~/.config/rex-agents/config.toml`** once. If `XDG_
 executable = "agent"
 ```
 
-**With `args` omitted, a supported agent can start work and use credits immediately.** To open the agent without a prompt, set `args = []`. With local Rex running, start a team from the project directory, inside or outside Rex:
+With local Rex running, start a team from the project directory, inside or outside Rex:
 
 ```sh
-rex-agents session new 'Find why checkout is slow. Have one agent measure the client and another the server. Do not edit. Keep me posted and come back with evidence.'
+rex-agents session new 'Find why checkout is slow. Measure only. Do not edit.'
 ```
 
-Open the returned session ID in Rex. Your current session and focus stay where they are. `session new` registers the coordinator, saves the goal and creates the shared artifact directory before starting your agent. If setup fails, the agent doesn't start. Inspect the retained terminal before trying again.
+Open **Find why checkout is slow** in Rex and select **Coordinator**. The session name uses up to six words from the goal. The CLI prints the session ID and leaves your current focus alone. It saves the full goal, registers the coordinator and creates the shared artifact directory before starting the agent. If setup fails, inspect the retained terminal before trying again.
 
-For automatic startup, use `agent` (Cursor), `cursor-agent`, `claude`, `codex` or `opencode` on PATH and omit `args`. The coordinator receives your goal and a short brief on delegation, updates and verification. Built-in workers receive their own assignment and a different brief on reporting blockers and handing back evidence. [See the launch formats and limits](INTERFACE.md#role-briefs-at-launch).
+**Start with a conversation.** The opening prompt tells the coordinator to acknowledge the goal, ask how you want to approach it and wait for your reply. Discuss the plan or say, for example, “Have one worker measure the client and another measure the server. Keep me posted and come back with evidence.” Built-in workers get their assignments immediately.
+
+For automatic startup, use `agent` (Cursor), `cursor-agent`, `claude`, `codex` or `opencode` on PATH and omit `args`. The pause is an instruction to the agent, not a permission check. The opening turn can use credits. Set `args = []` to open the agent without a prompt. [See the launch formats and limits](INTERFACE.md#role-briefs-at-launch).
 
 **If you copied the old Cursor `args` example, remove that line.** It asks for a command that no longer exists. Explicit arguments, absolute paths, other executable names and custom worker commands keep their literal arguments.
 
-For a custom launcher or an agent already running in a team, ask in its original tab: “Run `rex-agents context --json` and follow your role guidance and assignment.” Rex can target a tab but cannot tell whether the next input would answer a login or permission question, so the launcher never types into it.
+For a custom launcher or an agent already running in a team, ask in its original tab: “Run `rex-agents context --json` and follow your role guidance.” Rex can target a tab but cannot tell whether the next input would answer a login or permission question, so the launcher never types into it.
 
 This development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows. Each provider needs its normal installation, account and permissions. A shared checkout is not isolation.
 

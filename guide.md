@@ -4,9 +4,9 @@ Agents use the CLI. People use Rex and the original agent conversation. In a reg
 
 ## Coordinate a batch
 
-Announce the objective in the original chat. A window is a Rex tab; the main block is the agent's original terminal pane. Never borrow another block's REX_BLOCK. This development version supports one goal per Rex session; completing a handoff does not reset the team or free worker names.
+`rex-agents session new GOAL` starts a separate team in the current project directory. It names the session from the goal and registers the coordinator in the `Coordinator` tab. Treat the goal as background. Ask how the person wants to approach it, then wait for direction in that conversation without calling tools or launching workers.
 
-`rex-agents session new GOAL` starts a separate team in the current project directory. It registers the coordinator before launching the configured agent. In that new terminal, read `context` first and use the recorded goal. If the lookup fails or the role isn't `coordinator`, stop before launching workers and check the original terminal. Never start another session to repair a failed lookup.
+Once the person asks you to start, read `context` in your main block (the original terminal pane). If the lookup fails or your role isn't `coordinator`, stop and check the original terminal. Never borrow another block's REX_BLOCK or start a new session to repair a failed lookup. Each Rex session supports one goal; completing a handoff does not reset the team or free worker names.
 
 This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
 

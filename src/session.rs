@@ -59,7 +59,7 @@ fn config(goal: &str) -> Result<Config> {
     // Explicit args (even []) own the whole command. Never infer a provider from a path.
     let args = config
         .args
-        .get_or_insert_with(|| startup::arguments(name, startup::COORDINATOR, goal));
+        .get_or_insert_with(|| startup::coordinator_args(name, goal));
     if args.iter().any(|s| s.contains('\0')) {
         return Err(Error::new(
             "config",
@@ -98,7 +98,75 @@ struct Launch {
     config: Config,
 }
 
+pub const COORDINATOR_TAB: &str = "Coordinator";
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn session_label(goal: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let clean = goal
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|s| !s.is_empty())
+        .skip_while(|word| {
+            !word.chars().any(char::is_alphanumeric)
+                || word
+                    .strip_suffix(['.', ')'])
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut title = clean.as_str();
+    for prefix in [
+        "i would like you to ",
+        "i would like to ",
+        "i'd like to ",
+        "i’d like to ",
+        "i want you to ",
+        "i want to ",
+        "we need to ",
+        "could you ",
+        "can you ",
+        "please ",
+        "help me ",
+        "work on ",
+    ] {
+        if title
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            title = &title[prefix.len()..];
+        }
+    }
+    // Rex parses a leading hyphen as an option, even in a single argv element.
+    let title = title.trim_start_matches(['-', ' ']);
+    let mut words = Vec::new();
+    let mut length = 0;
+    for word in title.split_whitespace() {
+        let text = word.trim_end_matches(['.', '?', '!', ';', '。', '？', '！']);
+        if text.is_empty() {
+            break;
+        }
+        length += text.chars().count();
+        // Keep some of a long identifier rather than naming the session just "Fix".
+        if words.len() == 6 || (words.len() >= 2 && length > MAX_CHARS) {
+            if matches!(
+                words.last(),
+                Some(&("and" | "or" | "the" | "with" | "for" | "in" | "on" | "to"))
+            ) {
+                words.pop();
+            }
+            break;
+        }
+        words.push(text);
+        length += 1;
+        if text != word {
+            break;
+        }
+    }
+    if words.is_empty() {
+        return "Agent session".into();
+    }
+    words.join(" ").chars().take(MAX_CHARS).collect()
+}
 
 // `rex new` can return before its terminal runs. A one-use connection between our
 // two processes keeps argv out of Rex's saved command and reports setup errors.
@@ -126,7 +194,9 @@ pub fn new(goal: String) -> Result<Receipt> {
     listener.set_nonblocking(true)?;
     let mut cmd = rex::launcher(&server.endpoint, &binary)?;
     cmd.args(["new", "--json", "--keep-open", "--shell=none", "--cwd"])
-        .arg(&project);
+        .arg(&project)
+        .args(["--window", COORDINATOR_TAB])
+        .arg(session_label(&goal));
     for key in ["PATH", "HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"] {
         cmd.args(["--env", key]);
     }

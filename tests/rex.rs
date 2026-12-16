@@ -391,18 +391,94 @@ fn rex_executable() -> PathBuf {
     fs::canonicalize(String::from_utf8(found.stdout).unwrap().trim()).unwrap()
 }
 
-fn check_prompt(program: &str, argv: &str, guidance: &str, task: &str) {
+fn check_prompt(program: &str, argv: &str, guidance: &str, user: &str) {
     let args: Vec<_> = argv.split_terminator('\0').collect();
     assert!(!guidance.contains("$(false)"));
     assert!(!guidance.contains("rex-agents skill"));
-    let user = format!("Task:\n{task}");
     let combined = format!("{guidance}\n{user}");
     match program {
-        "claude" => assert_eq!(args, [program, "--append-system-prompt", guidance, &user]),
+        "claude" => assert_eq!(args, [program, "--append-system-prompt", guidance, user]),
         "opencode" => assert_eq!(args, [program, "--prompt", &combined]),
         "agent" | "cursor-agent" | "codex" => assert_eq!(args, [program, &combined]),
         _ => panic!("unexpected automatic launcher {program}"),
     }
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; uses only a scripted coordinator"]
+fn session_names_describe_the_goal_without_changing_it_or_the_calling_session() {
+    let rex = Rex::new();
+    let original = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(original["label"], "Find why checkout is slow");
+    let long_word = "測".repeat(100);
+    for (goal, expected) in [
+        (
+            "Find why checkout is slow. Start now!",
+            "Find why checkout is slow",
+        ),
+        (
+            "1. Investigate checkout latency. 2. Measure server time.",
+            "Investigate checkout latency",
+        ),
+        (
+            "... Investigate checkout latency",
+            "Investigate checkout latency",
+        ),
+        (
+            "Can you please fix checkout on slow mobile networks before Monday?",
+            "fix checkout on slow mobile networks",
+        ),
+        (
+            "I'd like to work on adding support for invoice exports and receipts",
+            "adding support for invoice exports",
+        ),
+        (
+            "Assess stale user notifications and broken icons",
+            "Assess stale user notifications",
+        ),
+        (
+            "  --window\tλ\nparsing\u{7}in src/main.rs",
+            "window λ parsing in src/main.rs",
+        ),
+        (
+            &format!("Fix {long_word}"),
+            &format!("Fix {}", "測".repeat(36)),
+        ),
+        (&long_word, &"測".repeat(40)),
+        ("...", "Agent session"),
+    ] {
+        let receipt = rex.call(&rex.block, &["session", "new", goal]);
+        let id = receipt["data"]["session_id"].as_str().unwrap();
+        assert_ne!(id, rex.session);
+        let session = rex.rex(&["session", "inspect", id, "--json"]);
+        assert_eq!(session["label"], expected);
+        assert_eq!(session["windows"][0]["label"], "Coordinator");
+        let block = receipt["data"]["block_id"].as_str().unwrap();
+        assert_eq!(rex.call(block, &["context"])["data"]["goal"], goal);
+    }
+    let after = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(after["label"], original["label"]);
+    assert_eq!(after["active_window_id"], original["active_window_id"]);
+}
+
+#[test]
+#[ignore = "requires local Rex 1.0.1; uses only a scripted worker"]
+fn coordinator_tab_stays_distinct_from_a_worker_with_the_same_name() {
+    let rex = Rex::new();
+    decode(
+        rex.spawn("Coordinator", &["/bin/sleep", "60"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let status = rex.until(|s| s["members"]["Coordinator"]["block_id"].is_string());
+    let block = status["members"]["Coordinator"]["block_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(rex.call(block, &["context"])["data"]["role"], "worker");
+    let session = rex.rex(&["session", "inspect", &rex.session, "--json"]);
+    assert_eq!(session["windows"][0]["label"], "Coordinator");
+    assert_eq!(session["windows"][1]["label"], "Coordinator (worker)");
 }
 
 #[test]
@@ -514,7 +590,10 @@ printf '%s\0' "${0##*/}" "$@" > "$dir/argv"
             assert_eq!(actual.next(), program.rsplit('/').next());
             assert_eq!(actual.collect::<Vec<_>>(), args.unwrap_or_default());
         } else {
-            check_prompt(program, &argv, guidance, &goal);
+            let opening = format!(
+                "Session goal (background only):\n{goal}\n\nBriefly acknowledge the goal and ask how the user wants to approach it. Wait for their reply without using tools."
+            );
+            check_prompt(program, &argv, guidance, &opening);
         }
         assert!(!project.join("evaluated").exists());
         let late = decode(
@@ -742,7 +821,12 @@ rex-agents done "Scripted $name launcher" --json
         let block = status["members"][provider]["block_id"].as_str().unwrap();
         assert_eq!(rex.call(block, &["context"]), context);
         let guidance = context["data"]["guidance"].as_str().unwrap();
-        check_prompt(executable, &argv, guidance, &task(provider));
+        check_prompt(
+            executable,
+            &argv,
+            guidance,
+            &format!("Task:\n{}", task(provider)),
+        );
         for essential in [
             "worker",
             "harness rules",

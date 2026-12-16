@@ -312,6 +312,8 @@ fn durable_history_survives_concurrent_commands_and_refuses_resets() {
     for essential in [
         "coordinator",
         "harness rules",
+        "Wait for the user",
+        "before investigating, editing or delegating",
         "rex-agents context --json",
         "data.goal",
         "rex-agents spawn",

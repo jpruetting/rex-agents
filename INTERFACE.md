@@ -25,22 +25,28 @@ All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments
 
 The [Cursor example](README.md#start-a-new-session-with-your-preferred-agent) uses `$XDG_CONFIG_HOME/rex-agents/config.toml` on both platforms. An absent, empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. No search starts in the checkout. TOML accepts only `executable` (a name in an absolute PATH directory or an absolute path) and optional `args` (an array of literal strings). No aliases, tilde expansion or shell evaluation. Config and executable checks precede session creation.
 
+`session new` gives Rex a session name and a `Coordinator` window label at creation. The session name uses the opening words of the goal, skipping list markers and common request prefixes and stopping at six words or 40 characters. It appears in Rex and can repeat across sessions. Use the returned ID to identify the team. No existing session or window is renamed.
+
+Worker names are case-sensitive. If you name a worker `Coordinator`, its tab reads `Coordinator (worker)` so you can tell the tabs apart. Address that worker as `Coordinator` in CLI commands.
+
 `session new` targets a running local server and leaves the caller and client focus alone. Rex starts this binary directly in the caller's current directory with the same PATH setup as `spawn`, plus `XDG_CONFIG_HOME`. A private, one-use connection between the two `rex-agents` processes carries the goal, command and Rex creation receipt. The new terminal checks its server instance, full session/window/block IDs and working directory against that request. It registers the coordinator, saves the goal and creates the shared directory before replacing itself with the interactive program. No wrapper stays running. The goal is available immediately as `data.goal` and `data.assignment` in `context --json`.
 
 Success confirms initialization and the handoff to the executable, not provider readiness or task completion. An initialization failure prevents execution. A failed exec can leave initialized state. Inspect the retained terminal for diagnostics. If a receipt or confirmation is lost (`launch_uncertain`), check `rex ls` and the new terminal before retrying. The CLI never retries or closes a session automatically.
 
 ## Role briefs at launch
 
-`session new` with **no `args` key** and an exact executable name below passes the coordinator brief and goal. `spawn --agent` passes the worker brief and assignment. The launcher sends one interactive user prompt, with `Task:` before the original text so a leading slash stays inside the request. `spawn` still parses a leading hyphen as an option. Start assignments with a verb, for example `Investigate --verbose output`. The text can appear in the provider's process arguments and history. Keep secrets out.
+`session new` with **no `args` key** and an exact executable name below passes the coordinator brief and frames the full goal as background. The opening prompt asks for a short acknowledgment and a question about the user's approach, with no tool calls. The coordinator should wait for direction in the conversation before investigating, editing or delegating. The CLI cannot enforce model behavior or detect a human reply.
+
+`spawn --agent` still passes the worker brief and an immediate `Task:` assignment. Both roles receive one interactive prompt with a fixed prefix so a leading slash stays inside the request. `spawn` still parses a leading hyphen as an option. Start assignments with a verb, for example `Investigate --verbose output`. The text can appear in the provider's process arguments and history. Keep secrets out.
 
 | Coordinator executable | Worker `--agent` | Interactive startup |
 | --- | --- | --- |
-| `agent` or `cursor-agent` | `cursor` (runs `agent`) | Cursor's positional prompt contains the brief and task. See `agent --help`. |
-| `claude` | `claude` | [Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) gets the static brief via `--append-system-prompt`, preserving its defaults. Only the task goes in the positional user prompt. |
-| `codex` | `codex` | [Codex](https://developers.openai.com/codex/cli/reference#codex-interactive) gets one positional prompt with the brief and task. No override of `developer_instructions`. |
-| `opencode` | `opencode` | [OpenCode](https://github.com/anomalyco/opencode/blob/v1.19.3/packages/opencode/src/cli/cmd/tui.ts#L112-L143) gets `--prompt` with the brief and task. A positional argument selects a project. |
+| `agent` or `cursor-agent` | `cursor` (runs `agent`) | Cursor's positional prompt contains the brief and opening message. See `agent --help`. |
+| `claude` | `claude` | [Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) gets the static brief via `--append-system-prompt`, preserving its defaults. Only the opening message goes in the positional user prompt. |
+| `codex` | `codex` | [Codex](https://developers.openai.com/codex/cli/reference#codex-interactive) gets one positional prompt with the brief and opening message. No override of `developer_instructions`. |
+| `opencode` | `opencode` | [OpenCode](https://github.com/anomalyco/opencode/blob/v1.19.3/packages/opencode/src/cli/cmd/tui.ts#L112-L143) gets `--prompt` with the brief and opening message. A positional argument selects a project. |
 
-An explicit `args` list, even `[]`, replaces the automatic arguments. Other names, absolute paths and `spawn ... -- COMMAND ...` stay literal. To opt in with a custom launcher, supply a prompt using its own syntax asking the agent to run `rex-agents context --json` and follow `data.guidance` and `data.assignment`.
+An explicit `args` list, even `[]`, replaces the automatic arguments. Other names, absolute paths and `spawn ... -- COMMAND ...` stay literal. To opt in with a custom launcher, supply a prompt using its own syntax asking the agent to run `rex-agents context --json` and follow `data.guidance` for its role.
 
 `context` returns the brief for the verified block's role only, separate from the unchanged assignment. The team goal is shared. To refresh a running agent, ask it to read context in its own main block. Check `status` before resuming: reading context does not prove the original process is still running. The [workflow guide](guide.md) has examples for both roles.
 
