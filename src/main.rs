@@ -2,6 +2,7 @@
 
 mod rex;
 mod session;
+mod startup;
 mod store;
 
 use clap::{Parser, Subcommand};
@@ -42,7 +43,7 @@ impl From<io::Error> for Error {
 #[command(
     version,
     about = "Coordinate local coding agents through Rex. Agents use this CLI; people use Rex.",
-    after_help = "Start a team from your project directory: rex-agents session new GOAL\nFor the workflow: rex-agents skill show"
+    after_help = "Start a team from your project directory: rex-agents session new GOAL\nRefresh your role and task: rex-agents context --json"
 )]
 struct Cli {
     /// Emit one JSON value, or JSON Lines with wait --follow.
@@ -59,19 +60,19 @@ enum Action {
         #[command(subcommand)]
         command: Session,
     },
-    /// Show verified identity, assignment, state path and artifact directory if available.
+    /// Show verified identity, role guidance, assignment, state path and artifact directory.
     Context,
     /// Open an interactive worker in a named, unfocused window (coordinator only).
     #[command(
-        after_help = "Choose exactly one launcher: --agent PROVIDER or -- COMMAND ...\nBuilt-in provider launchers are not yet verified with real accounts. Custom launchers must read rex-agents skill show and context --json.\nIf delivery is uncertain, inspect status before retrying; names are never reused.\n\nExamples:\n  rex-agents spawn server 'Measure latency; do not edit' --agent claude\n  rex-agents spawn server 'Measure latency; do not edit' -- ./worker"
+        after_help = "Choose exactly one launcher: --agent PROVIDER or -- COMMAND ...\nBuilt-ins pass a worker brief and task at launch. Custom commands get only your arguments. Have them read rex-agents context --json.\nIf delivery is uncertain, inspect status before retrying; names are never reused.\n\nExamples:\n  rex-agents spawn server 'Measure latency; do not edit' --agent claude\n  rex-agents spawn server 'Measure latency; do not edit' -- ./worker"
     )]
     Spawn {
         /// Unique worker name: 1-48 ASCII letters, digits, - or _; not coordinator.
         name: String,
         /// Assignment, owned paths and constraints; stored in worker context.
         task: String,
-        /// Installed interactive CLI: claude, codex, or cursor (agent).
-        #[arg(long, conflicts_with = "command", required_unless_present = "command")]
+        /// Installed interactive CLI (cursor runs agent).
+        #[arg(long, value_parser = ["claude", "codex", "cursor", "opencode"], conflicts_with = "command", required_unless_present = "command")]
         agent: Option<String>,
         #[arg(last = true, num_args = 1..)]
         command: Vec<String>,
@@ -131,11 +132,6 @@ enum Action {
     },
     /// Submit a final handoff. A submitted result is not independently verified.
     Done { summary: String },
-    /// Print the version-matched guide, even outside Rex.
-    Skill {
-        #[command(subcommand)]
-        command: Skill,
-    },
     #[command(name = "__coordinator", hide = true)]
     Coordinator { socket: std::path::PathBuf },
     #[command(name = "__exec", hide = true)]
@@ -143,6 +139,8 @@ enum Action {
         name: String,
         attempt: String,
         session: String,
+        #[arg(long)]
+        prompt_for: Option<String>,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -152,7 +150,7 @@ enum Action {
 enum Session {
     /// Initialize a new session in the current directory and start the interactive agent.
     #[command(
-        after_help = "On macOS and Linux, configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n\nUse a name on PATH or an absolute path. Optional args are literal strings, for example:\n  args = [\"Run `rex-agents context --json` and follow the goal and any guidance it returns.\"]\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Setup creates the team and shared artifact directory before the agent starts. The goal is stored in context, not appended to the command."
+        after_help = "On macOS and Linux, configure ~/.config/rex-agents/config.toml (or $XDG_CONFIG_HOME/rex-agents/config.toml if absolute). Example for Cursor:\n  executable = \"agent\"\n\nOmit args for agent, cursor-agent, claude, codex or opencode to start with a coordinator brief and the goal. This can start work immediately.\nExplicit args (including []) are literal and disable automatic prompts. Other names and absolute paths are custom. Ask the agent to read rex-agents context --json.\n\nWith local Rex running:\n  rex-agents session new 'Find why checkout is slow; measure only'\n\nOpen the returned session in Rex. Setup creates the team and shared artifact directory before the agent starts."
     )]
     New {
         /// Team objective and constraints; stored locally in plaintext.
@@ -167,12 +165,6 @@ enum Artifact {
         after_help = "Example:\n  dir=\"$(rex-agents artifact path)\" || exit 1\n  ls \"$dir\""
     )]
     Path,
-}
-
-#[derive(Subcommand)]
-enum Skill {
-    /// Print the guide shipped with this binary; no installation or Rex needed.
-    Show,
 }
 
 fn duration(s: &str) -> std::result::Result<Duration, String> {
@@ -328,21 +320,6 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         session::start(&socket)?;
         unreachable!("exec replaces the launcher on success");
     }
-    if matches!(
-        action,
-        Action::Skill {
-            command: Skill::Show
-        }
-    ) {
-        let guide = include_str!("../guide.md");
-        if machine {
-            return Ok(ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"guide":guide}),
-            ));
-        }
-        println!("{guide}");
-        return Ok((None, 0));
-    }
     let id = rex::identity()?;
     if matches!(
         action,
@@ -378,6 +355,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             name,
             attempt,
             session,
+            prompt_for,
             command,
         } => {
             if id.session_id != session {
@@ -425,7 +403,17 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
             );
             store.save(&state)?;
             drop(store);
-            let err = Command::new(&command[0]).args(&command[1..]).exec();
+            // Build the prompt here so Rex never saves the assignment in its window command.
+            let mut child = Command::new(&command[0]);
+            child.args(&command[1..]);
+            if let Some(program) = prompt_for {
+                child.args(startup::arguments(
+                    &program,
+                    startup::WORKER,
+                    &state.members[&name].task,
+                ));
+            }
+            let err = child.exec();
             let (store, mut state, _) = load(&id, OpenMode::Update)?;
             state.members.get_mut(&name).expect("registered").phase = "failed".into();
             state.event(
@@ -459,22 +447,11 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                 ));
             }
             text(&task)?;
-            if let Some(agent) = agent {
-                command = vec![
-                    match agent.as_str() {
-                        "claude" => "claude",
-                        "codex" => "codex",
-                        "cursor" => "agent",
-                        _ => {
-                            return Err(Error::new(
-                                "usage",
-                                "Use --agent claude|codex|cursor or -- COMMAND ...",
-                            ));
-                        }
-                    }
-                    .into(),
-                ];
-                command.push("Read `rex-agents skill show` and `rex-agents context --json`. Carry out the assignment in context, follow its constraints, report meaningful progress, and finish with an evidence-backed handoff through rex-agents. Do not delegate to other agents.".into());
+            let provider = agent
+                .as_deref()
+                .map(|name| if name == "cursor" { "agent" } else { name });
+            if let Some(program) = provider {
+                command.push(program.to_owned());
             }
             let program = rex::executable(&command[0])?;
             command[0] = program.to_string_lossy().into_owned();
@@ -537,25 +514,27 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                     "--json",
                     "--cwd",
                 ])
-                .arg(project)
-                .args([
-                    "--env",
-                    "PATH",
-                    "--env",
-                    "HOME",
-                    "--env",
-                    "XDG_STATE_HOME",
-                    "--env",
-                    &format!("REX_SERVER={}", id.endpoint),
-                    "--",
-                    binary_path,
-                    "__exec",
-                    &name,
-                    &attempt,
-                    &id.session_id,
-                    "--",
-                ])
-                .args(&command);
+                .arg(project);
+            for key in ["PATH", "HOME", "XDG_STATE_HOME"] {
+                launch.args(["--env", key]);
+            }
+            if provider.is_some() {
+                launch.args(["--env", "XDG_CONFIG_HOME"]);
+            }
+            launch.args([
+                "--env",
+                &format!("REX_SERVER={}", id.endpoint),
+                "--",
+                binary_path,
+                "__exec",
+                &name,
+                &attempt,
+                &id.session_id,
+            ]);
+            if let Some(program) = provider {
+                launch.args(["--prompt-for", program]);
+            }
+            launch.arg("--").args(&command);
             let launched = launch.output();
             let (store, mut state, _) = load(&id, OpenMode::Update)?;
             let worker = state
@@ -714,8 +693,13 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
         }
         Action::Context => {
             let (store, state, caller) = load(&id, OpenMode::Read)?;
+            let (role, guidance) = if caller == "coordinator" {
+                ("coordinator", startup::COORDINATOR)
+            } else {
+                ("worker", startup::WORKER)
+            };
             Ok(ok(
-                json!({"name":caller,"role":if caller == "coordinator" {"coordinator"} else {"worker"},"assignment":state.members[&caller].task,
+                json!({"name":caller,"role":role,"guidance":guidance,"assignment":state.members[&caller].task,
                 "artifacts_dir":store.artifacts_dir().ok(),
                 "goal":state.goal,"project":state.project,"state_path":store.path,"session_id":id.session_id,"window_id":id.window_id,"block_id":id.block_id,
                 "rex_version":id.rex_version,"api_revision":id.api_revision,"endpoint":id.endpoint}),
@@ -893,7 +877,7 @@ fn execute(action: Action, machine: bool) -> Result<(Option<Value>, i32)> {
                 json!({"event":event,"outcome":"submitted","verified":false,"native_status":native}),
             ))
         }
-        Action::Skill { .. } | Action::Session { .. } | Action::Coordinator { .. } => {
+        Action::Session { .. } | Action::Coordinator { .. } => {
             unreachable!()
         }
     }

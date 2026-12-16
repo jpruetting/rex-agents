@@ -44,6 +44,7 @@ impl Rex {
             .arg(dir.path().join("rex-state"))
             .args(["--restore=false", "--config"])
             .arg(config)
+            .env("XDG_CONFIG_HOME", dir.path().join("server-config"))
             .env_remove("REX_SERVER")
             .env_remove("REX_BLOCK")
             .stdin(Stdio::null())
@@ -218,6 +219,12 @@ fn synthetic_checkout_question_reply_progress_and_handoff() {
         blocked["members"]["client"]["block_id"],
         blocked["members"]["server"]["block_id"]
     );
+    let server_block = blocked["members"]["server"]["block_id"].as_str().unwrap();
+    let recovered = rex.call(server_block, &["context"]);
+    let guidance = recovered["data"]["guidance"].as_str().unwrap();
+    assert!(guidance.contains("rex-agents status --json"));
+    assert!(guidance.contains("already blocked"));
+    assert_eq!(rex.status()["members"]["server"]["phase"], "blocked");
     let after = rex.rex(&["session", "inspect", &rex.session, "--json"]);
     assert_eq!(before["active_window_id"], after["active_window_id"]);
     assert_eq!(
@@ -378,6 +385,20 @@ fn rex_executable() -> PathBuf {
     fs::canonicalize(String::from_utf8(found.stdout).unwrap().trim()).unwrap()
 }
 
+fn check_prompt(program: &str, argv: &str, guidance: &str, task: &str) {
+    let args: Vec<_> = argv.split_terminator('\0').collect();
+    assert!(!guidance.contains("$(false)"));
+    assert!(!guidance.contains("rex-agents skill"));
+    let user = format!("Task:\n{task}");
+    let combined = format!("{guidance}\n{user}");
+    match program {
+        "claude" => assert_eq!(args, [program, "--append-system-prompt", guidance, &user]),
+        "opencode" => assert_eq!(args, [program, "--prompt", &combined]),
+        "agent" | "cursor-agent" | "codex" => assert_eq!(args, [program, &combined]),
+        _ => panic!("unexpected automatic launcher {program}"),
+    }
+}
+
 #[test]
 #[ignore = "requires local Rex 1.0.1; uses only a scripted coordinator"]
 fn session_new_initializes_before_the_first_agent_command() {
@@ -399,23 +420,50 @@ rex-agents context --json > context.json
 dir=$(rex-agents artifact path)
 test -d "$dir"
 test -t 0 && test -t 1 && test -t 2 || exit 1
-printf '%s\n' "$#" "$@" > "$dir/argv"
+printf '%s\0' "${0##*/}" "$@" > "$dir/argv"
 "#,
     )
     .unwrap();
     fs::set_permissions(tools.join("agent"), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(
-        &config,
-        r#"executable = "agent"
-args = ["--json", "", "two words 'λ'", "$(echo bad > evaluated); $HOME *", "-follow"]
-"#,
-    )
-    .unwrap();
+    for name in ["cursor-agent", "claude", "codex", "opencode", "custom"] {
+        symlink("agent", tools.join(name)).unwrap();
+    }
+    let previous = [
+        "Run `rex-agents context --json` and follow the goal and any guidance it returns. See `rex-agents skill show` for the workflow.",
+    ];
+    let literal = [
+        "--json",
+        "",
+        "two words 'λ'",
+        "$(echo bad > evaluated); $HOME *",
+        "-follow",
+    ];
+    let absolute = tools.join("agent");
     let original = rex.call(&rex.block, &["context"]);
     let before = rex.rex(&["session", "inspect", &rex.session, "--json"]);
-    for (inside, goal) in [(false, "Check 'λ' & $HOME"), (true, "A second assignment")] {
-        let mut cmd = rex.command(&rex.block, &["session", "new", goal]);
-        if !inside {
+    for (i, (program, args)) in [
+        ("agent", None),
+        ("agent", Some(previous.as_slice())),
+        ("agent", Some(literal.as_slice())),
+        ("agent", Some(&[])),
+        ("cursor-agent", None),
+        ("claude", None),
+        ("codex", None),
+        ("opencode", None),
+        ("custom", None),
+        (absolute.to_str().unwrap(), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut source = format!("executable = {program:?}\n");
+        if let Some(args) = args {
+            source.push_str(&format!("args = {args:?}\n"));
+        }
+        fs::write(&config, source).unwrap();
+        let goal = format!("/check 'λ' & $HOME {i}.\nKeep `$(false)` literal.\n");
+        let mut cmd = rex.command(&rex.block, &["session", "new", &goal]);
+        if i == 0 {
             cmd.env_remove("REX_BLOCK");
         }
         let result = decode(
@@ -449,10 +497,19 @@ args = ["--json", "", "two words 'λ'", "$(echo bad > evaluated); $HOME *", "-fo
         let first: Value =
             serde_json::from_slice(&fs::read(project.join("context.json")).unwrap()).unwrap();
         assert_eq!(first, context);
-        assert_eq!(
-            fs::read_to_string(dir.join("argv")).unwrap(),
-            "5\n--json\n\ntwo words 'λ'\n$(echo bad > evaluated); $HOME *\n-follow\n"
-        );
+        let guidance = data["guidance"].as_str().unwrap();
+        assert!(guidance.contains("rex-agents spawn"));
+        assert!(guidance.contains("Verify handoffs"));
+        assert!(!guidance.contains("--blocked"));
+        assert!(!guidance.contains("Do not delegate"));
+        let argv = fs::read_to_string(dir.join("argv")).unwrap();
+        if args.is_some() || program == "custom" || Path::new(program).is_absolute() {
+            let mut actual = argv.split_terminator('\0');
+            assert_eq!(actual.next(), program.rsplit('/').next());
+            assert_eq!(actual.collect::<Vec<_>>(), args.unwrap_or_default());
+        } else {
+            check_prompt(program, &argv, guidance, &goal);
+        }
         assert!(!project.join("evaluated").exists());
         let late = decode(
             rex.command(block, &["done", "Late handoff"])
@@ -620,6 +677,9 @@ fn session_new_stops_on_setup_or_exec_failure() {
 fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let rex = Rex::new();
+    let coordinator = rex.call(&rex.block, &["context"]);
+    let task =
+        |name: &str| format!("Measure {name}'s 'λ' path.\nDo not edit. Keep `$(false)` literal.");
     // Give the launcher no path to any installed provider or account.
     let tools = rex.dir.path().join("fixture-tools");
     fs::create_dir(&tools).unwrap();
@@ -628,6 +688,7 @@ fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
         ("claude", "claude"),
         ("codex", "codex"),
         ("cursor", "agent"),
+        ("opencode", "opencode"),
     ];
     for (provider, executable) in providers {
         let path = tools.join(executable);
@@ -635,10 +696,10 @@ fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
             &path,
             r#"#!/bin/sh
 set -eu
-test "$#" -eq 1
 test -t 0 && test -t 1 && test -t 2 || exit 1
 name=${0##*/}
-printf '%s' "$1" > "$name.prompt"
+printf '%s' "${XDG_CONFIG_HOME:-}" > "$name.config"
+printf '%s\0' "$name" "$@" > "$name.argv"
 rex-agents context --json > "$name.context"
 rex-agents done "Scripted $name launcher" --json
 "#,
@@ -648,7 +709,7 @@ rex-agents done "Scripted $name launcher" --json
         decode(
             rex.command(
                 &rex.block,
-                &["spawn", provider, "Read only", "--agent", provider],
+                &["spawn", provider, &task(provider), "--agent", provider],
             )
             .env("PATH", &tools)
             .env("HOME", rex.dir.path())
@@ -663,16 +724,46 @@ rex-agents done "Scripted $name launcher" --json
             .all(|(name, _)| s["runtime"][name]["activity"] == "exited")
     });
     for (provider, executable) in providers {
-        let prompt =
-            fs::read_to_string(rex.dir.path().join(format!("{executable}.prompt"))).unwrap();
-        assert!(prompt.contains("rex-agents skill show"));
-        assert!(prompt.contains("rex-agents context --json"));
+        assert_eq!(
+            fs::read_to_string(rex.dir.path().join(format!("{executable}.config"))).unwrap(),
+            rex.dir.path().join("config").to_str().unwrap()
+        );
+        let argv = fs::read_to_string(rex.dir.path().join(format!("{executable}.argv"))).unwrap();
         let context: Value = serde_json::from_slice(
             &fs::read(rex.dir.path().join(format!("{executable}.context"))).unwrap(),
         )
         .unwrap();
+        let block = status["members"][provider]["block_id"].as_str().unwrap();
+        assert_eq!(rex.call(block, &["context"]), context);
+        let guidance = context["data"]["guidance"].as_str().unwrap();
+        check_prompt(executable, &argv, guidance, &task(provider));
+        for essential in [
+            "worker",
+            "harness rules",
+            "Do not delegate",
+            "rex-agents context --json",
+            "data.assignment",
+            "rex-agents report",
+            "--blocked",
+            "rex-agents wait coordinator --after",
+            "--failed",
+            "rex-agents done",
+            "evidence paths",
+        ] {
+            assert!(
+                guidance.contains(essential),
+                "{provider} missing {essential}"
+            );
+        }
+        assert!(!guidance.contains("rex-agents spawn"));
+        assert!(!guidance.contains("rex-agents send"));
+        assert!(!guidance.contains("Verify handoffs"));
         assert_eq!(context["data"]["name"], provider);
-        assert_eq!(context["data"]["assignment"], "Read only");
+        assert_eq!(context["data"]["role"], "worker");
+        assert_ne!(context["data"]["guidance"], coordinator["data"]["guidance"]);
+        assert_eq!(context["data"]["goal"], coordinator["data"]["goal"]);
+        assert_eq!(context["data"]["assignment"], task(provider));
+        assert_eq!(status["members"][provider]["task"], task(provider));
         assert_eq!(
             status["members"][provider]["handoff"],
             format!("Scripted {executable} launcher")
@@ -971,10 +1062,11 @@ fn worker_uses_caller_home_state_fallback() {
             &[
                 "/bin/sh",
                 "-c",
-                "\"$1\" context --json > \"$2\"",
+                r#"test "$#" -eq 3 && test "$3" = -json && "$1" context --json > "$2""#,
                 "fixture",
                 CLI,
                 output.to_str().unwrap(),
+                "-json",
             ],
         )
         .env("HOME", &home)
@@ -997,6 +1089,13 @@ fn worker_uses_caller_home_state_fallback() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(context["data"]["name"], "home");
+    assert_eq!(context["data"]["assignment"], "Measure only. Do not edit.");
+    assert!(
+        context["data"]["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("worker")
+    );
     assert_eq!(
         context["data"]["state_path"],
         coordinator["data"]["state_path"]

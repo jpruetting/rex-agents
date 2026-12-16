@@ -24,7 +24,6 @@ Install the binary if you want agents to find it on PATH:
 ```sh
 cargo install --path . --locked
 rex-agents --help
-rex-agents skill show
 ```
 
 Only use providers and projects you have permission to test. Agents can spend credits and modify shared files.
@@ -37,29 +36,21 @@ On macOS and Linux, create **`~/.config/rex-agents/config.toml`** once. If `XDG_
 executable = "agent"
 ```
 
-With local Rex running, run one command from the project directory, inside or outside Rex:
+**With `args` omitted, a supported agent can start work and use credits immediately.** To open the agent without a prompt, set `args = []`. With local Rex running, start a team from the project directory, inside or outside Rex:
 
 ```sh
-rex-agents session new 'Find why checkout is slow; measure only'
+rex-agents session new 'Find why checkout is slow. Have one agent measure the client and another the server. Do not edit. Keep me posted and come back with evidence.'
 ```
 
 Open the returned session ID in Rex. Your current session and focus stay where they are. `session new` registers the coordinator, saves the goal and creates the shared artifact directory before starting your agent. If setup fails, the agent doesn't start. Inspect the retained terminal before trying again.
 
-The minimal config starts an interactive CLI with no arguments. Ask the agent to run `rex-agents context --json` to read the goal. To have Cursor start with that request each time, add this optional line to the same file:
+For automatic startup, use `agent` (Cursor), `cursor-agent`, `claude`, `codex` or `opencode` on PATH and omit `args`. The coordinator receives your goal and a short brief on delegation, updates and verification. Built-in workers receive their own assignment and a different brief on reporting blockers and handing back evidence. [See the launch formats and limits](INTERFACE.md#role-briefs-at-launch).
 
-```toml
-args = ["Run `rex-agents context --json` and follow the goal and any guidance it returns. See `rex-agents skill show` for the workflow."]
-```
+**If you copied the old Cursor `args` example, remove that line.** It asks for a command that no longer exists. Explicit arguments, absolute paths, other executable names and custom worker commands keep their literal arguments.
 
-For another CLI, set `executable` to `"claude"`, `"opencode"` or an absolute path. Remove `args` or adapt it to that program's interactive syntax. Arguments are literal. The launcher never appends the goal, evaluates shell syntax, changes permissions or searches the checkout for config.
+For a custom launcher or an agent already running in a team, ask in its original tab: “Run `rex-agents context --json` and follow your role guidance and assignment.” Rex can target a tab but cannot tell whether the next input would answer a login or permission question, so the launcher never types into it.
 
-For example, try this follow-up in a disposable project:
-
-> Read `rex-agents skill show`. Find out why checkout is slow. Have one agent measure the client and another measure the server. Don't edit anything. Keep me posted and come back with evidence.
-
-This development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows and their normal interactive permissions. Built-in worker launchers select `claude`, `codex`, or Cursor's `agent` command and supply a startup prompt to read their assignment. Provider execution needs that provider's normal installation and account. Custom launchers work through `-- COMMAND ...` without shell interpolation. A shared checkout is not isolation.
-
-The version-matched guide is embedded in the binary. An optional discoverable skill is supplied in `skills/coordinating-rex-agents/SKILL.md`; installation is manual and requires choosing the provider's skill directory. Inspect any existing experimental `rex-agents` skill first. No command installs a skill, edits provider settings, or overwrites an existing guide.
+This development version supports one goal per Rex session; a completed handoff does not reset the team or free worker names. Workers use named, unfocused windows. Each provider needs its normal installation, account and permissions. A shared checkout is not isolation.
 
 For beta feedback, include the OS, Rex client/server versions, provider version or scripted demo, expected behavior and what happened. Note any focus change, missing evidence, duplicate question or missing status indicator. Keep prompts, terminal logs, customer data and credentials out of public comments.
 

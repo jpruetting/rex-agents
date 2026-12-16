@@ -1,6 +1,6 @@
 # Contributing
 
-Use the pinned Rust 1.89 toolchain. Run the formatting, clippy and test commands in the README. Keep Rex-dependent tests opt-in, use private servers, and never require an account or paid model. Keep Rust responsible for mechanics and the embedded guide responsible for agent judgment. Check `rex COMMAND --help` on the actual supported version before changing its integration.
+Use the pinned Rust 1.89 toolchain. Run the formatting, clippy and test commands in the README. Keep Rex-dependent tests opt-in, use private servers, and never require an account or paid model. Keep launch mechanics in Rust and role guidance in `startup/`. The same briefs go to interactive launchers and `context`. Check `rex COMMAND --help` on the actual supported version before changing its integration.
 
 Keep discussion respectful and constructive. Avoid sharing customer code, pane transcripts, prompts or credentials in public comments. A private sensitive-report contact has not been selected. Do not post sensitive details publicly. Package and binary releases are blocked on choosing that channel.
 

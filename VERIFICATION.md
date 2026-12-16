@@ -1,25 +1,38 @@
 # Verification and remaining release gates
 
-This source beta targets supervised local testing. All automated Rex checks use disposable servers and scripted workers. They require no provider accounts or changes to an existing Rex setup.
+This source beta targets supervised local testing. The Rust tests use disposable servers and scripted workers. They require no provider accounts or changes to an existing Rex setup.
 
 ## Compatibility is measured per combination
 
 | Combination | Status | Scope |
 | --- | --- | --- |
 | Linux x86-64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for scripted workflow | Private-server integration suite; no graphical client attached |
-| Linux x86-64, offline CLI/state stub | Verified for CLI/storage contracts | Machine output, errors, embedded guide, concurrent history, private files, XDG fallback, refusal to reset bad/newer state; not Rex compatibility evidence |
-| macOS 27.2 arm64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for scripted workflow | Build, formatting, clippy, portable and private-server integration tests; no graphical client attached |
+| Linux x86-64, offline CLI/state stub | Verified for CLI/storage contracts | Machine output, errors, coordinator guidance, concurrent history, private files, XDG fallback, refusal to reset bad/newer state; not Rex compatibility evidence |
+| macOS 27.2 arm64, Rust 1.89.0, Rex server/CLI 1.0.1, API 31, local Unix socket | Verified for the earlier scripted workflow | Build, formatting, clippy, portable and private-server integration tests before role injection; no graphical client attached |
 | Rex Mac graphical client | Untested | Native unfocused tabs, input, resize, Ctrl-C, Program Resume and restore need maintainer-supervised checks |
-| Claude Code, Codex, Cursor, OpenCode interactive CLIs | Untested | Real prompt/permission/TTY behavior and proactive original-chat reporting require permission to use accounts |
+| Claude Code, Codex, Cursor, OpenCode interactive startup on Linux x86-64 | Limited | [Offline launch checks](#interactive-startup-without-a-live-provider) below. No signed-in sessions, live models or model behavior tested. |
 | Native OSC 7501 reporting through a verified controlling terminal | Limited | Scripted working/error/done records and provider-root coexistence verified against Rex's block method on Linux and macOS; visible artwork and real providers untested |
 | Detached OSC delivery | Unsupported | Durable reports survive with explicit delivery diagnostics; no retained-terminal helper or provider hooks |
 | Other Rex versions, remote transport, Windows | Unsupported | No compatibility claim |
 
 The Rex downloads used for local testing were checked against the vendor's published SHA-256. The project does not vendor or redistribute Rex. Rust is edition 2024 and the declared minimum/pinned toolchain is 1.89.0. The portable CI matrix covers 1.89.0 and stable. The real-Rex suite runs separately with the supported binary on PATH.
 
-The beta passed formatting, locked build, clippy with warnings denied, the portable suite and the real-Rex suite on both listed platforms with Rust 1.89.0. The portable checks also passed on Linux with Rust 1.100.1. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
+The beta passed formatting, locked build, clippy with warnings denied, the portable suite and the real-Rex suite on both listed platforms with Rust 1.89.0. The portable checks also passed on Linux with Rust 1.100.1. Role injection and removal of the skill command were retested on Linux with Rust 1.89.0 only. Streaming tests parse each event and the final timeout as separate JSON lines, with and without `--json`.
 
 The README demo ran twice on each platform with a temporary config on an isolated server. Each run started a separate team. Both workers and the coordinator submitted handoffs, the coordinator's window stayed active, and the second run left the first team's history intact. A separate four-second command returned its exit status despite exceeding the three-second connection timeout.
+
+## Interactive startup without a live provider
+
+On Linux x86-64 with Rex 1.0.1 / API 31, the packaged binary started both roles with `session new` and `spawn --agent` in private Rex terminals with disposable homes, synthetic tasks and no companion skill. A network namespace allowed only loopback. A local HTTP fixture checked requests containing tools for one copy of the matching brief and task, neither from the other role. It returned errors without running a model. These checks are separate from the Rust suite.
+
+| CLI | Result for both roles |
+| --- | --- |
+| Claude Code 2.1.348 | In a configured test home the request included the default system text plus only the static brief for that role. The user message contained the original goal or assignment. A fresh home stopped at onboarding. |
+| Codex 0.177.4 | The user message contained the matching brief and task. The fixture's existing developer instructions remained present. |
+| OpenCode 1.19.6 | `--prompt` submitted the matching brief and task in the user message. Both roles used the provider configured only in the caller's `XDG_CONFIG_HOME`, separate from the server's configuration. |
+| Cursor `agent` 2026.12.14-b001b4d | `--help` describes an initial positional prompt. Both interactive launches stopped at login. Only the argument handoff was verified, not delivery beyond login. |
+
+In a separate check, a delayed stand-in switched from a simulated approval screen to a prompt. Rex reported identical `process`, `program_status`, `modes` and `input_mode` results in both states. A second stand-in exited 7 without a prompt. Neither received terminal input. A test marker sent to a third, unfocused byte recorder by full block ID reached only that recorder. Revision 31's `write` method acknowledges queued bytes without a readiness check.
 
 ## The scripted scenario covers coordination, not model judgment
 
@@ -29,7 +42,7 @@ The `session new` tests use a stand-in `agent` on an isolated PATH. It runs `con
 
 The artifact test moves the directory created by `session new` aside and launches two scripted workers in different working directories. Both can read their assignments. Coordinator and worker lookups leave the directory missing. After the fixture restores it, each worker uses `artifact path` and the same `mktemp` template, announces its file and reads both results. A second session starts empty and rejects a moved coordinator's lookup. Portable tests check exact path output, missing state and locks, retained history, permissions, unsafe directory replacements, session ID collisions and failed initial writes.
 
-A separate launcher test restricts PATH to Rex and stand-ins for `claude`, `codex` and Cursor's `agent`. It checks the executable mapping, a single startup prompt, terminal attachment on all three standard streams, worker context and the submitted handoff. This tests how rex-agents starts a process, not whether a provider accepts the prompt or follows it.
+The launcher tests restrict PATH to Rex and stand-ins for all four providers. They compare exact argument boundaries, the first context read and a refresh for each role. They check distinct multiline tasks, role separation, terminal attachment, worker handoffs and recovery while blocked. Cursor's previous optional prompt, explicit empty arguments and custom commands stay literal. No test requires a skill to load.
 
 Failure controls exercise duplicate-name races, instant executor exit without handoff, preflight failure without a stranded name, lost window-creation response without a duplicate, rejection of late handoffs after exit, exit 5 distinct from timeout, quotes/spaces/Unicode in argv, event replay and exclusive cursors, JSON Lines termination, unrelated sessions, denied nested spawn, private state permissions and unreadable/newer state preservation. Each integration fixture verifies its isolated server PID and shuts down only its own endpoint. The portable suite separately exercises concurrent durable writes without requiring Rex.
 
@@ -45,7 +58,7 @@ The reviewer rechecked these corrections and reran the targeted Linux native-sta
 
 The fixtures contain no real benchmark claim: printed synthetic evidence is not a timing measurement. Read `tests/fixtures/worker.sh` for the worker and `tests/rex.rs` for the coordinator. Provider-native status is represented by a synthetic root record; real-provider coexistence still needs permissioned verification.
 
-The local source package passed `cargo package --locked --allow-dirty`, including a build from Cargo's extracted package directory. Installation from that extracted package into an empty local install root succeeded; the installed binary returned version 0.1.0 and its embedded guide without Rex. This is a local packaging check, not publication or a target-specific binary release.
+The local source package passed `cargo package --locked --allow-dirty`, including a build from Cargo's extracted package directory. The package includes both role briefs and no companion skill. The binary reports its version and help without Rex. This is a local packaging check, not publication or a target-specific binary release.
 
 A Linux debug-build sample using the offline Rex contract stub waited for five seconds with 4,820 KiB peak RSS and user/system CPU each below `/usr/bin/time`'s 0.01-second display resolution. It timed out with exit 5 as specified. Adding 100 identical 53-byte synthetic message payloads grew the state file from 851 to 18,947 bytes. The measurement includes CLI startup but excludes real Rex request cost; it does not establish a large-history scaling bound.
 

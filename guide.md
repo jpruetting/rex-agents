@@ -1,6 +1,6 @@
 # Coordinating agents through Rex (rex-agents 0.1.0)
 
-Agents use the CLI. People use Rex and the original agent conversation. Use `rex-agents COMMAND --help` for exact options; inspect JSON `ok` as well as the process exit status. For Rex layout, capture or terminal operations, consult `rex skill show`.
+Agents use the CLI. People use Rex and the original agent conversation. In a registered team terminal, `rex-agents context --json` refreshes your role guidance and assignment. Use `rex-agents COMMAND --help` for exact options. Check JSON `ok` as well as the process exit status.
 
 ## Coordinate a batch
 
@@ -19,7 +19,7 @@ rex-agents spawn server 'Measure server receipt delivery; do not edit' --agent c
 rex-agents wait --progress --after "$cursor" --for 5m --json
 ```
 
-Give workers nonconflicting ownership and explicit constraints. A shared checkout is not isolation. Workers cannot spawn workers. Built-in launchers (`claude`, `codex`, `cursor`) supply startup instructions to read guide/context. Custom `rex-agents spawn NAME TASK -- COMMAND ...` launchers must supply those instructions themselves. All launchers keep normal interactive permissions.
+Give workers nonconflicting ownership and explicit constraints. A shared checkout is not isolation. Workers cannot spawn workers. Built-in launchers (`claude`, `codex`, `cursor`, `opencode`) supply the worker brief and assignment at startup. Custom `rex-agents spawn NAME TASK -- COMMAND ...` launchers get only your arguments. Have them read `rex-agents context --json` for `data.guidance` and `data.assignment`. Respect harness rules and normal interactive permissions.
 
 Record the snapshot cursor before launch. After handling an event, save its ID and drain bursts with `rex-agents wait --progress --after ID --for 0s --json`. If shell calls do not preserve variables, use the numeric ID directly. Resume from the last handled event, never a newer snapshot cursor. Reading does not consume events; sender/progress filters can leave ID gaps. Exit 5 ends a wait without cancelling work or proving success.
 
@@ -79,4 +79,4 @@ An uncertain worker launch retains its name and attempt. Do not retry automatica
 
 If the original coordinator is still running, verify `context` and `status` before resuming its saved cursor. An exited coordinator cannot restart in place. Inspect `status` from a remaining team member or review the saved state and evidence. Check for live work and ask the person before starting a separate team.
 
-One-shot foreground waits suit buffered agent tools. Coordinator-only `rex-agents wait --follow --json` is for a streaming consumer; it includes progress and a final timeout record, with a total deadline. Do not interpret end of stream as success. No skill files, provider settings or recovery policies are installed implicitly. Keep credentials out of goals, tasks, messages, arguments and evidence. State is private plaintext for the same local OS user, not an agent sandbox.
+One-shot foreground waits suit buffered agent tools. Coordinator-only `rex-agents wait --follow --json` is for a streaming consumer; it includes progress and a final timeout record, with a total deadline. Do not interpret end of stream as success. Keep credentials out of goals, tasks, messages, arguments and evidence. State is private plaintext for the same local OS user, not an agent sandbox.

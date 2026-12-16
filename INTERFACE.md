@@ -1,15 +1,15 @@
 # CLI contract, schema 1
 
-`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help`, `--version`, and `skill show` work without Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31. Only `session new` starts a team. It can run inside or outside Rex and always creates a separate session. Other team commands require full canonical IDs and registered main-block membership.
+`rex-agents` 0.1.0 is Unix-only, Rust edition 2024, minimum Rust 1.89. `--help` and `--version` work without Rex. All team commands require a verified local Rex 1.0.1 server / API revision 31. Only `session new` starts a team. It can run inside or outside Rex and always creates a separate session. Other team commands require full canonical IDs and registered main-block membership.
 
 ## Commands compose without terminal input
 
 | Command | Data returned with `--json` |
 | --- | --- |
 | `session new GOAL` | New `session_id`, `window_id`, `block_id`; without `--json`, prints just the session ID and a newline |
-| `context` | `name`, `role`, `assignment`, `goal`, `project`, `state_path`, `artifacts_dir` (nullable), full session/window/block IDs, endpoint and Rex version/revision |
-| `spawn NAME TASK --agent claude\|codex\|cursor` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
-| `spawn NAME TASK -- COMMAND ...` | Same receipt; custom launcher must read guide/context itself |
+| `context` | `name`, `role`, `guidance`, `assignment`, `goal`, `project`, `state_path`, `artifacts_dir` (nullable), full session/window/block IDs, endpoint and Rex version/revision |
+| `spawn NAME TASK --agent claude\|codex\|cursor\|opencode` | `name`, assignment `attempt`, `launch`, optional Rex `creation` receipt |
+| `spawn NAME TASK -- COMMAND ...` | Same receipt; custom launcher must request context itself |
 | `run [--name LABEL] -- COMMAND ...` | `kind: child_exit`, `child_exit_code`, Rex split `creation` receipt; child output stays in the split |
 | `status` | `goal`, `project`, `state_path`, `members`, `runtime`, `last_event_id`, `presentation` diagnostic |
 | `artifact path` | Absolute `artifacts_dir`; without `--json`, prints just the path and a newline |
@@ -18,17 +18,33 @@
 | `wait [NAME] [--after ID] [--for DURATION] [--progress]` | Next addressed `event`, without consuming it; optional NAME filters sender |
 | `wait ... --follow` | Coordinator-only stream of events including progress, ending with a timeout record |
 | `done SUMMARY` | `event`, `outcome: submitted`, `verified: false`, `native_status`; identical repeats return `reused: true` without repeating terminal delivery |
-| `skill show` | Binary `version` and embedded `guide` |
 
 All commands accept `--json` or `-json`. `-follow` aliases `--follow`. Arguments after `--` are never rewritten. Durations accept nonnegative integer `ms`, `s` or `m`, up to 24 hours. Worker names contain 1–48 ASCII letters, digits, `-` or `_`; `coordinator` is reserved. Stored team text is nonempty and at most 65536 UTF-8 bytes.
 
 ## Only `session new` reads the coordinator config
 
-The [Cursor example](README.md#start-a-new-session-with-your-preferred-agent) uses `$XDG_CONFIG_HOME/rex-agents/config.toml` on both platforms. An absent, empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. No search starts in the checkout. TOML accepts only `executable` (a name in an absolute PATH directory or an absolute path) and optional `args` (an array of literal strings). No aliases, tilde expansion, shell evaluation or extra arguments. Config and executable checks precede session creation.
+The [Cursor example](README.md#start-a-new-session-with-your-preferred-agent) uses `$XDG_CONFIG_HOME/rex-agents/config.toml` on both platforms. An absent, empty or relative `XDG_CONFIG_HOME` falls back to `$HOME/.config`. No search starts in the checkout. TOML accepts only `executable` (a name in an absolute PATH directory or an absolute path) and optional `args` (an array of literal strings). No aliases, tilde expansion or shell evaluation. Config and executable checks precede session creation.
 
 `session new` targets a running local server and leaves the caller and client focus alone. Rex starts this binary directly in the caller's current directory with the same PATH setup as `spawn`, plus `XDG_CONFIG_HOME`. A private, one-use connection between the two `rex-agents` processes carries the goal, command and Rex creation receipt. The new terminal checks its server instance, full session/window/block IDs and working directory against that request. It registers the coordinator, saves the goal and creates the shared directory before replacing itself with the interactive program. No wrapper stays running. The goal is available immediately as `data.goal` and `data.assignment` in `context --json`.
 
 Success confirms initialization and the handoff to the executable, not provider readiness or task completion. An initialization failure prevents execution. A failed exec can leave initialized state. Inspect the retained terminal for diagnostics. If a receipt or confirmation is lost (`launch_uncertain`), check `rex ls` and the new terminal before retrying. The CLI never retries or closes a session automatically.
+
+## Role briefs at launch
+
+`session new` with **no `args` key** and an exact executable name below passes the coordinator brief and goal. `spawn --agent` passes the worker brief and assignment. The launcher sends one interactive user prompt, with `Task:` before the original text so a leading slash stays inside the request. `spawn` still parses a leading hyphen as an option. Start assignments with a verb, for example `Investigate --verbose output`. The text can appear in the provider's process arguments and history. Keep secrets out.
+
+| Coordinator executable | Worker `--agent` | Interactive startup |
+| --- | --- | --- |
+| `agent` or `cursor-agent` | `cursor` (runs `agent`) | Cursor's positional prompt contains the brief and task. See `agent --help`. |
+| `claude` | `claude` | [Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) gets the static brief via `--append-system-prompt`, preserving its defaults. Only the task goes in the positional user prompt. |
+| `codex` | `codex` | [Codex](https://developers.openai.com/codex/cli/reference#codex-interactive) gets one positional prompt with the brief and task. No override of `developer_instructions`. |
+| `opencode` | `opencode` | [OpenCode](https://github.com/anomalyco/opencode/blob/v1.19.3/packages/opencode/src/cli/cmd/tui.ts#L112-L143) gets `--prompt` with the brief and task. A positional argument selects a project. |
+
+An explicit `args` list, even `[]`, replaces the automatic arguments. Other names, absolute paths and `spawn ... -- COMMAND ...` stay literal. To opt in with a custom launcher, supply a prompt using its own syntax asking the agent to run `rex-agents context --json` and follow `data.guidance` and `data.assignment`.
+
+`context` returns the brief for the verified block's role only, separate from the unchanged assignment. The team goal is shared. To refresh a running agent, ask it to read context in its own main block. Check `status` before resuming: reading context does not prove the original process is still running. The [workflow guide](guide.md) has examples for both roles.
+
+The launcher never sends a second prompt through a terminal. `rex send -b BLOCK` can target a specific block, but the terminal accepts bytes for whatever currently reads input. Process identity, terminal modes and Program Status don't distinguish the agent's composer from a login or approval screen. `rex wait` observes exit, not readiness. Neither queued text nor a returned block ID confirms that the agent received a prompt.
 
 ## Artifacts belong to the verified session
 
@@ -78,7 +94,7 @@ Events contain monotonically increasing `id`, `from`, `to`, `kind`, `text`. Kind
 
 `spawn`, `report` and `done` require Rex to observe the launched process in the same server instance. An exited or replaced coordinator cannot reserve a worker name or open a worker window. Older format-1 coordinators without a recorded PID retain their original block-based checks.
 
-`spawn` explicitly forwards the caller's PATH, HOME and XDG_STATE_HOME, plus the verified REX_SERVER endpoint. It prepends this binary's directory to PATH so startup instructions can find it. `run` explicitly forwards PATH so commands and their subprocesses resolve the caller's tools. Neither command copies the full caller environment. These values are persisted by Rex; credentials must not be embedded in them. No secret environment variable is added to a terminal's saved configuration by this CLI.
+`spawn` explicitly forwards the caller's PATH, HOME and XDG_STATE_HOME, plus the verified REX_SERVER endpoint. Built-in launchers also forward XDG_CONFIG_HOME so providers use the caller's configuration directory. The launcher prepends this binary's directory to PATH so startup instructions can find it. `run` explicitly forwards PATH so commands and their subprocesses resolve the caller's tools. Neither command copies the full caller environment. These values are persisted by Rex; credentials must not be embedded in them. No secret environment variable is added to a terminal's saved configuration by this CLI.
 
 ## Rex owns native presentation
 
@@ -90,4 +106,4 @@ Each assignment owns `rex-agents/<attempt UUID without hyphens>`, separate from 
 
 Native messages replace control characters and Unicode line/paragraph separators with spaces and truncate at a UTF-8 boundary to 2048 decoded bytes. Base64 encoding stays within 2732 bytes and the whole sequence within 4096 bytes. The complete original text stays in durable state. Nonblocking writes handle short writes and retry backpressure within a 100ms budget, ordered under the state lock after saving, without Rex requests inside that transaction. SIGTTOU is blocked for the write and the previous thread signal mask is restored, so background job control cannot suspend the writer while it holds the lock. Delivery is best effort, not atomic with durable state or Rex observation.
 
-The CLI retains no terminal access for detached tools and installs no provider hooks or helpers. Passive model wake-up, automated replacement, skill installation, remote orchestration and automatic worktrees are outside this first development build. This version supports one goal per Rex session; final handoffs do not reset state or make names reusable.
+The CLI retains no terminal access for detached tools and installs no provider hooks or helpers. Passive model wake-up, automated replacement, remote orchestration and automatic worktrees are outside this first development build. This version supports one goal per Rex session; final handoffs do not reset state or make names reusable.

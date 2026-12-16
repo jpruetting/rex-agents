@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result, rex,
+    Error, Result, rex, startup,
     store::{self, Member, OpenMode, State, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -22,11 +22,10 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Config {
     executable: String,
-    #[serde(default)]
-    args: Vec<String>,
+    args: Option<Vec<String>>,
 }
 
-fn config() -> Result<Config> {
+fn config(goal: &str) -> Result<Config> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -57,7 +56,11 @@ fn config() -> Result<Config> {
             format!("{file}: executable must be a name on PATH or an absolute path"),
         ));
     }
-    if config.args.iter().any(|s| s.contains('\0')) {
+    // Explicit args (even []) own the whole command. Never infer a provider from a path.
+    let args = config
+        .args
+        .get_or_insert_with(|| startup::arguments(name, startup::COORDINATOR, goal));
+    if args.iter().any(|s| s.contains('\0')) {
         return Err(Error::new(
             "config",
             format!("{file}: args cannot contain NUL bytes"),
@@ -100,7 +103,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 // `rex new` can return before its terminal runs. A one-use connection between our
 // two processes keeps argv out of Rex's saved command and reports setup errors.
 pub fn new(goal: String) -> Result<Receipt> {
-    let config = config()?;
+    let config = config(&goal)?;
     let project = env::current_dir()?;
     let binary = env::current_exe()?;
     store::state_base()?;
@@ -283,7 +286,7 @@ fn initialize_and_exec(launch: Launch, stream: &mut UnixStream) -> Result<()> {
     register(id, launch.project, launch.goal)?;
     let program = launch.config.executable;
     let args = std::iter::once(&program)
-        .chain(&launch.config.args)
+        .chain(launch.config.args.iter().flatten())
         .map(|arg| CString::new(arg.as_str()))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| Error::new("launcher", "Invalid executable or argument"))?;

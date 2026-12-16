@@ -15,24 +15,10 @@ fn cli(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn embedded_guide_works_without_rex_and_matches_binary() {
-    let out = cli(&["skill", "show", "-json"]);
-    assert!(out.status.success());
-    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(value["data"]["version"], env!("CARGO_PKG_VERSION"));
-    assert!(
-        value["data"]["guide"]
-            .as_str()
-            .unwrap()
-            .contains("Agents use the CLI. People use Rex")
-    );
-    assert!(!out.stdout.contains(&0x1b));
-}
-
-#[test]
 fn missing_identity_and_usage_are_machine_readable() {
     for (args, code, error) in [
         (vec!["context", "--json"], 1, "identity"),
+        (vec!["skill", "show", "--json"], 2, "usage"),
         (vec!["init", "goal", "--json"], 2, "usage"),
         (vec!["session", "adopt", "goal", "--json"], 2, "usage"),
         (vec!["session", "new", "--json"], 2, "usage"),
@@ -320,6 +306,24 @@ fn durable_history_survives_concurrent_commands_and_refuses_resets() {
     assert!(out.status.success(), "{out:?}");
     let context = command(&["context", "--json"]).output().unwrap();
     let team: Value = serde_json::from_slice(&context.stdout).unwrap();
+    assert_eq!(team["data"]["role"], "coordinator");
+    assert_eq!(team["data"]["assignment"], new[2]);
+    let guidance = team["data"]["guidance"].as_str().unwrap();
+    for essential in [
+        "coordinator",
+        "harness rules",
+        "rex-agents context --json",
+        "data.goal",
+        "rex-agents spawn",
+        "rex-agents status",
+        "rex-agents wait --progress --after",
+        "rex-agents send",
+        "rex-agents done",
+    ] {
+        assert!(guidance.contains(essential), "missing {essential}");
+    }
+    assert!(!guidance.contains("rex-agents skill"));
+    assert!(!guidance.contains("rex-agents init"));
     let state_path = PathBuf::from(team["data"]["state_path"].as_str().unwrap());
     assert!(state_path.starts_with(dir.path().join(".local/state/rex-agents")));
     // Existing format-1 coordinators have no recorded launcher PID.
