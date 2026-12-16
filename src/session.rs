@@ -25,7 +25,7 @@ struct Config {
     args: Option<Vec<String>>,
 }
 
-fn config(goal: &str) -> Result<Config> {
+fn config() -> Result<(Config, String)> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -44,7 +44,7 @@ fn config(goal: &str) -> Result<Config> {
             format!("Cannot read {file}: {e}. Set executable = \"agent\" there for Cursor"),
         )
     })?;
-    let mut config: Config = toml::from_str(&source)
+    let config: Config = toml::from_str(&source)
         .map_err(|e| Error::new("config", format!("Invalid {file}: {}", e.message())))?;
     let name = &config.executable;
     if name.trim().is_empty()
@@ -56,11 +56,7 @@ fn config(goal: &str) -> Result<Config> {
             format!("{file}: executable must be a name on PATH or an absolute path"),
         ));
     }
-    // Explicit args (even []) own the whole command. Never infer a provider from a path.
-    let args = config
-        .args
-        .get_or_insert_with(|| startup::coordinator_args(name, goal));
-    if args.iter().any(|s| s.contains('\0')) {
+    if config.args.iter().flatten().any(|s| s.contains('\0')) {
         return Err(Error::new(
             "config",
             format!("{file}: args cannot contain NUL bytes"),
@@ -75,11 +71,11 @@ fn config(goal: &str) -> Result<Config> {
             format!("{file}: {name:?} not found or not executable; install it on PATH or set an absolute executable path"),
         )
     })?;
-    config.executable = program
+    let program = program
         .into_os_string()
         .into_string()
         .map_err(|_| Error::new("launcher", "Executable path must be UTF-8"))?;
-    Ok(config)
+    Ok((config, program))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +92,7 @@ struct Launch {
     project: PathBuf,
     goal: String,
     config: Config,
+    program: String,
 }
 
 pub const COORDINATOR_TAB: &str = "Coordinator";
@@ -171,7 +168,7 @@ fn session_label(goal: &str) -> String {
 // `rex new` can return before its terminal runs. A one-use connection between our
 // two processes keeps argv out of Rex's saved command and reports setup errors.
 pub fn new(goal: String) -> Result<Receipt> {
-    let config = config(&goal)?;
+    let (config, program) = config()?;
     let project = env::current_dir()?;
     let binary = env::current_exe()?;
     store::state_base()?;
@@ -242,6 +239,7 @@ pub fn new(goal: String) -> Result<Receipt> {
         project,
         goal,
         config,
+        program,
     };
     let session = &launch.receipt.session_id;
     let reply = handoff(&listener, &launch).map_err(|e| {
@@ -313,7 +311,7 @@ pub fn start(socket: &Path) -> Result<()> {
     result
 }
 
-fn register(id: rex::Identity, project: PathBuf, goal: String) -> Result<()> {
+fn register(store: &Store, id: rex::Identity, project: PathBuf, goal: String) -> Result<()> {
     let coordinator = Member {
         task: goal.clone(),
         attempt: uuid::Uuid::new_v4().to_string(),
@@ -337,7 +335,7 @@ fn register(id: rex::Identity, project: PathBuf, goal: String) -> Result<()> {
         last_event_id: 0,
     };
     state.event("coordinator", "coordinator", "init", &goal);
-    Store::open(&state.session_id, OpenMode::Create)?.initialize(&state)
+    store.initialize(&state)
 }
 
 fn initialize_and_exec(launch: Launch, stream: &mut UnixStream) -> Result<()> {
@@ -353,10 +351,17 @@ fn initialize_and_exec(launch: Launch, stream: &mut UnixStream) -> Result<()> {
             "New terminal or working directory differs from the launch request",
         ));
     }
-    register(id, launch.project, launch.goal)?;
-    let program = launch.config.executable;
+    let store = Store::open(&id.session_id, OpenMode::Create)?;
+    // Only the configured name selects a provider. Explicit args (even []) stay literal.
+    let (arguments, _plugin) = match launch.config.args {
+        Some(args) => (args, None),
+        None => startup::COORDINATOR.args(&launch.config.executable, store.dir())?,
+    };
+    register(&store, id, launch.project, launch.goal)?;
+    drop(store);
+    let program = launch.program;
     let args = std::iter::once(&program)
-        .chain(launch.config.args.iter().flatten())
+        .chain(&arguments)
         .map(|arg| CString::new(arg.as_str()))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| Error::new("launcher", "Invalid executable or argument"))?;

@@ -44,7 +44,9 @@ rex-agents session new 'Find why checkout is slow. Measure only. Do not edit.'
 
 Open **Find why checkout is slow** in Rex and select **Coordinator**. The session name uses up to six words from the goal. The CLI prints the session ID and leaves your current focus alone. It saves the full goal, registers the coordinator and creates the shared artifact directory before starting the agent. If setup fails, inspect the retained terminal before trying again.
 
-**Start with a conversation.** The opening prompt tells the coordinator to acknowledge the goal, ask how you want to approach it and wait for your reply. Discuss the plan or say, for example, “Have one worker measure the client and another measure the server. Keep me posted and come back with evidence.” Built-in workers get their assignments immediately.
+**Start with a conversation.** The coordinator should read the goal with `rex-agents context --json`, ask how you want to approach it and wait for your reply. Discuss the plan or say, for example, “Have one worker measure the client and another measure the server. Keep me posted and come back with evidence.” Workers read their assignments with the same command and start without that pause.
+
+For Cursor, the opening messages are “Let's discuss the session goal.” and “Start your assignment.” The CLI supplies each role's instructions through a private, rules-only plugin for that launch. It doesn't edit your project or Cursor settings. Use a Cursor version with `--plugin-dir` and local plugins enabled. If the agent doesn't know its role, ask it to run `rex-agents context --json` and follow the returned guidance.
 
 **Ask for a split when you want to watch a command.** Both roles get instructions to use their normal tools for routine checks. To see live output, say “Show the test run in a split.” In an unsplit tab, the output opens below the conversation, takes the bottom quarter and stays there after the command exits. The CLI won't stack another pane or close existing ones.
 

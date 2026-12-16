@@ -189,6 +189,10 @@ impl Store {
         Ok(Self { path, _lock: lock })
     }
 
+    pub fn dir(&self) -> &Path {
+        self.path.parent().expect("state directory")
+    }
+
     // Serialize split requests for this tab without blocking reports or other tabs.
     pub fn lock_split(&self, window: &str) -> Result<File> {
         let path = self.path.with_file_name(format!("{window}.lock"));
@@ -266,7 +270,7 @@ impl Store {
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
-        let parent = self.path.parent().expect("state directory");
+        let parent = self.dir();
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(&mut file, state)
             .map_err(|e| Error::new("state", e.to_string()))?;

@@ -4,9 +4,9 @@ Agents use the CLI. People use Rex and the original agent conversation. In a reg
 
 ## Coordinate a batch
 
-`rex-agents session new GOAL` starts a separate team in the current project directory. It names the session from the goal and registers the coordinator in the `Coordinator` tab. Treat the goal as background. Ask how the person wants to approach it, then wait for direction in that conversation without calling tools or launching workers.
+`rex-agents session new GOAL` starts a separate team in the current project directory. It names the session from the goal and registers the coordinator in the `Coordinator` tab. On the opening turn, run only `rex-agents context --json` in your main block (the original terminal pane). Stop if the lookup fails or your role isn't `coordinator`. Treat `data.goal` as background. Ask how the person wants to approach it and wait for direction in that conversation.
 
-Once the person asks you to start, read `context` in your main block (the original terminal pane). If the lookup fails or your role isn't `coordinator`, stop and check the original terminal. Never borrow another block's REX_BLOCK or start a new session to repair a failed lookup. Each Rex session supports one goal; completing a handoff does not reset the team or free worker names.
+Once the person asks you to start, check `status` before delegating. Never borrow another block's REX_BLOCK or start a new session to repair a failed lookup. Each Rex session supports one goal; completing a handoff does not reset the team or free worker names.
 
 This example uses `jq` to read the cursor; you can also read `data.last_event_id` directly. Use only approved providers. Real provider behavior remains unverified in this build.
 
@@ -19,7 +19,7 @@ rex-agents spawn server 'Measure server receipt delivery; do not edit' --agent c
 rex-agents wait --progress --after "$cursor" --for 5m --json
 ```
 
-Give workers nonconflicting ownership and explicit constraints. A shared checkout is not isolation. Workers cannot spawn workers. Built-in launchers (`claude`, `codex`, `cursor`, `opencode`) supply the worker brief and assignment at startup. Custom `rex-agents spawn NAME TASK -- COMMAND ...` launchers get only your arguments. Have them read `rex-agents context --json` for `data.guidance` and `data.assignment`. Respect harness rules and normal interactive permissions.
+Give workers nonconflicting ownership and explicit constraints. A shared checkout is not isolation. Workers cannot spawn workers. Built-in launchers (`claude`, `codex`, `cursor`, `opencode`) tell workers to read their assignment from `rex-agents context --json`. Custom `rex-agents spawn NAME TASK -- COMMAND ...` launchers get only your arguments. Have them read the same command for `data.guidance` and `data.assignment`. Respect harness rules and normal interactive permissions.
 
 Record the snapshot cursor before launch. After handling an event, save its ID and drain bursts with `rex-agents wait --progress --after ID --for 0s --json`. If shell calls do not preserve variables, use the numeric ID directly. Resume from the last handled event, never a newer snapshot cursor. Reading does not consume events; sender/progress filters can leave ID gaps. Exit 5 ends a wait without cancelling work or proving success.
 

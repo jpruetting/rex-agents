@@ -281,6 +281,40 @@ fn failed_initial_save_leaves_no_new_artifacts_directory() {
 }
 
 #[test]
+fn cursor_rule_failure_stops_launch_and_discards_the_partial_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = fixture(dir.path());
+    fs::write(
+        dir.path().join(".config/rex-agents/config.toml"),
+        "executable = 'agent'",
+    )
+    .unwrap();
+    symlink("/usr/bin/true", dir.path().join("agent")).unwrap();
+    let out = command(&["session", "new", "Check startup", "--json"])
+        .env("FIXTURE_FAIL_SAVE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "launcher");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cursor")
+    );
+    let sessions = dir.path().join(".local/state/rex-agents/sessions");
+    let session = fs::read_dir(sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(session.join("session.lock").exists());
+    assert_eq!(fs::read_dir(session).unwrap().count(), 1);
+}
+
+#[test]
 fn non_utf8_state_base_returns_json_before_writing() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let dir = tempfile::tempdir().unwrap();

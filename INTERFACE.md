@@ -35,16 +35,18 @@ Success confirms initialization and the handoff to the executable, not provider 
 
 ## Role briefs at launch
 
-`session new` with **no `args` key** and an exact executable name below passes the coordinator brief and frames the full goal as background. The opening prompt asks for a short acknowledgment and a question about the user's approach, with no tool calls. The coordinator should wait for direction in the conversation before investigating, editing or delegating. The CLI cannot enforce model behavior or detect a human reply.
+`session new` with **no `args` key** and an exact executable name below uses the generic opener “Let's discuss the session goal.” The coordinator brief calls for just one tool on the opening turn: `rex-agents context --json`. The coordinator should acknowledge `data.goal`, ask how to approach it and wait for direction before investigating, editing or delegating. The CLI cannot enforce model behavior or detect a human reply.
 
-`spawn --agent` still passes the worker brief and an immediate `Task:` assignment. Both roles receive one interactive prompt with a fixed prefix so a leading slash stays inside the request. `spawn` still parses a leading hyphen as an option. Start assignments with a verb, for example `Investigate --verbose output`. The text can appear in the provider's process arguments and history. Keep secrets out.
+`spawn --agent` uses “Start your assignment.” Workers should read `data.assignment` and the goal constraints from `rex-agents context --json`, report their start and begin immediately. Both roles must stop on a failed lookup or role mismatch. No built-in launcher inserts goal or assignment text into provider arguments, rules or opening prompts. The initial CLI invocation, Rex session title, local state, tool results and chat history can still contain task details. Keep secrets out.
 
 | Coordinator executable | Worker `--agent` | Interactive startup |
 | --- | --- | --- |
-| `agent` or `cursor-agent` | `cursor` (runs `agent`) | Cursor's positional prompt contains the brief and opening message. See `agent --help`. |
+| `agent` or `cursor-agent` | `cursor` (runs `agent`) | Cursor gets `--plugin-dir PATH` with one `alwaysApply` role rule. Only the opening message goes in the positional prompt. |
 | `claude` | `claude` | [Claude Code](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) gets the static brief via `--append-system-prompt`, preserving its defaults. Only the opening message goes in the positional user prompt. |
 | `codex` | `codex` | [Codex](https://developers.openai.com/codex/cli/reference#codex-interactive) gets one positional prompt with the brief and opening message. No override of `developer_instructions`. |
 | `opencode` | `opencode` | [OpenCode](https://github.com/anomalyco/opencode/blob/v1.19.3/packages/opencode/src/cli/cmd/tui.ts#L112-L143) gets `--prompt` with the brief and opening message. A positional argument selects a project. |
+
+Each automatic Cursor launch creates a fresh private `cursor-*` directory beside `session.json`, separate from shared artifacts. It contains only `.cursor-plugin/plugin.json` and `rules/rex-agents.mdc` and stays with the session so Cursor can reload it. Setup never writes to `.cursor` or installs a global plugin. A file creation error stops launch. Cursor must support `--plugin-dir` and allow local plugins. A successful launch does not confirm that Cursor applied the rule.
 
 An explicit `args` list, even `[]`, replaces the automatic arguments. Other names, absolute paths and `spawn ... -- COMMAND ...` stay literal. To opt in with a custom launcher, supply a prompt using its own syntax asking the agent to run `rex-agents context --json` and follow `data.guidance` for its role.
 

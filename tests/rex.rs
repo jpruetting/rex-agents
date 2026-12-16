@@ -398,16 +398,49 @@ fn rex_executable() -> PathBuf {
     fs::canonicalize(String::from_utf8(found.stdout).unwrap().trim()).unwrap()
 }
 
-fn check_prompt(program: &str, argv: &str, guidance: &str, user: &str) {
+fn check_prompt(program: &str, argv: &str, data: &Value, user: &str) {
+    use std::os::unix::fs::PermissionsExt;
     let args: Vec<_> = argv.split_terminator('\0').collect();
+    let guidance = data["guidance"].as_str().unwrap();
+    assert!(!argv.contains(data["goal"].as_str().unwrap()));
+    assert!(!argv.contains(data["assignment"].as_str().unwrap()));
     assert!(!guidance.contains("$(false)"));
     assert!(!guidance.contains("rex-agents skill"));
+    assert!(guidance.contains("rex-agents context --json"));
     assert!(guidance.contains("only if the user asks for a split"));
     let combined = format!("{guidance}\n{user}");
     match program {
+        "agent" | "cursor-agent" => {
+            assert_eq!(args.len(), 4);
+            assert_eq!(args, [program, "--plugin-dir", args[2], user]);
+            let plugin = Path::new(args[2]);
+            let state = Path::new(data["state_path"].as_str().unwrap());
+            assert_eq!(plugin.parent(), state.parent());
+            let manifest = plugin.join(".cursor-plugin/plugin.json");
+            let rule = plugin.join("rules/rex-agents.mdc");
+            for path in [plugin, &manifest, &rule] {
+                let meta = fs::symlink_metadata(path).unwrap();
+                assert!(!meta.is_symlink());
+                assert_eq!(meta.permissions().mode() & 0o077, 0);
+            }
+            let role = data["role"].as_str().unwrap();
+            let json: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"name": format!("rex-agents-{role}")})
+            );
+            let rule = fs::read_to_string(rule).unwrap();
+            let (header, body) = rule
+                .strip_prefix("---\n")
+                .unwrap()
+                .split_once("\n---\n")
+                .unwrap();
+            assert!(header.lines().any(|line| line == "alwaysApply: true"));
+            assert_eq!(body.trim(), guidance.trim());
+        }
         "claude" => assert_eq!(args, [program, "--append-system-prompt", guidance, user]),
         "opencode" => assert_eq!(args, [program, "--prompt", &combined]),
-        "agent" | "cursor-agent" | "codex" => assert_eq!(args, [program, &combined]),
+        "codex" => assert_eq!(args, [program, &combined]),
         _ => panic!("unexpected automatic launcher {program}"),
     }
 }
@@ -598,11 +631,11 @@ printf '%s\0' "${0##*/}" "$@" > "$dir/argv"
             assert_eq!(actual.next(), program.rsplit('/').next());
             assert_eq!(actual.collect::<Vec<_>>(), args.unwrap_or_default());
         } else {
-            let opening = format!(
-                "Session goal (background only):\n{goal}\n\nBriefly acknowledge the goal and ask how the user wants to approach it. Wait for their reply without using tools."
-            );
-            check_prompt(program, &argv, guidance, &opening);
+            check_prompt(program, &argv, data, "Let's discuss the session goal.");
+            assert!(guidance.contains("ask how the user wants to approach it"));
         }
+        assert!(!project.join(".cursor").exists());
+        assert!(!home.join(".cursor").exists());
         assert!(!project.join("evaluated").exists());
         let late = decode(
             rex.command(block, &["done", "Late handoff"])
@@ -769,14 +802,52 @@ fn session_new_stops_on_setup_or_exec_failure() {
 #[ignore = "requires local Rex 1.0.1; uses only stand-ins for provider CLIs"]
 fn built_in_launchers_pass_one_prompt_and_an_interactive_terminal() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let rex = Rex::new();
-    let coordinator = rex.call(&rex.block, &["context"]);
+    let mut rex = Rex::server();
     let task =
         |name: &str| format!("Measure {name}'s 'λ' path.\nDo not edit. Keep `$(false)` literal.");
     // Give the launcher no path to any installed provider or account.
     let tools = rex.dir.path().join("fixture-tools");
     fs::create_dir(&tools).unwrap();
     symlink(rex_executable(), tools.join("rex")).unwrap();
+    fs::write(
+        rex.dir.path().join("config/rex-agents/config.toml"),
+        "executable = 'cursor-agent'",
+    )
+    .unwrap();
+    let script = tools.join("cursor-agent");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+printf '%s\0' cursor-agent "$@" > coordinator.argv
+exec /bin/sleep 120
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    let new = decode(
+        rex.command("", &["session", "new", "Measure checkout. Do not edit."])
+            .env("PATH", &tools)
+            .env("HOME", rex.dir.path())
+            .output()
+            .unwrap(),
+        0,
+    );
+    rex.block = new["data"]["block_id"].as_str().unwrap().into();
+    let coordinator = rex.call(&rex.block, &["context"]);
+    let spawn = |name: &str, provider: &str| {
+        decode(
+            rex.command(
+                &rex.block,
+                &["spawn", name, &task(name), "--agent", provider],
+            )
+            .env("PATH", &tools)
+            .env("HOME", rex.dir.path())
+            .output()
+            .unwrap(),
+            0,
+        );
+    };
     let providers = [
         ("claude", "claude"),
         ("codex", "codex"),
@@ -799,17 +870,7 @@ rex-agents done "Scripted $name launcher" --json
         )
         .unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        decode(
-            rex.command(
-                &rex.block,
-                &["spawn", provider, &task(provider), "--agent", provider],
-            )
-            .env("PATH", &tools)
-            .env("HOME", rex.dir.path())
-            .output()
-            .unwrap(),
-            0,
-        );
+        spawn(provider, provider);
     }
     let status = rex.until(|s| {
         providers
@@ -832,9 +893,10 @@ rex-agents done "Scripted $name launcher" --json
         check_prompt(
             executable,
             &argv,
-            guidance,
-            &format!("Task:\n{}", task(provider)),
+            &context["data"],
+            "Start your assignment.",
         );
+        assert!(!guidance.contains("ask how the user wants to approach it"));
         for essential in [
             "worker",
             "harness rules",
@@ -867,6 +929,27 @@ rex-agents done "Scripted $name launcher" --json
             format!("Scripted {executable} launcher")
         );
     }
+
+    // A failed worker exec must leave the other two Cursor plugins intact.
+    fs::write(tools.join("agent"), "#!/missing-interpreter\n").unwrap();
+    spawn("broken", "cursor");
+    let status = rex.until(|s| s["runtime"]["broken"]["activity"] == "exited");
+    assert_eq!(status["members"]["broken"]["phase"], "failed");
+    let argv = fs::read_to_string(rex.dir.path().join("coordinator.argv")).unwrap();
+    check_prompt(
+        "cursor-agent",
+        &argv,
+        &coordinator["data"],
+        "Let's discuss the session goal.",
+    );
+    let session = Path::new(coordinator["data"]["state_path"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    let plugins = fs::read_dir(session)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.join(".cursor-plugin").is_dir());
+    assert_eq!(plugins.count(), 2);
 }
 
 #[test]
