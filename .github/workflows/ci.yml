@@ -1,0 +1,20 @@
+name: Rust checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rust: ["1.89.0", stable]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+      - run: cargo +${{ matrix.rust }} fmt --check
+      - run: cargo +${{ matrix.rust }} build --locked
+      - run: cargo +${{ matrix.rust }} clippy --locked --all-targets -- -D warnings
+      - run: cargo +${{ matrix.rust }} test --locked
